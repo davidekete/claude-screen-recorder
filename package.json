@@ -5,7 +5,8 @@
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "render": "node dist/render-cli.js"
   },
   "license": "MIT",
   "dependencies": {
@@ -18,6 +19,7 @@
   },
   "type": "module",
   "bin": {
-    "claude-screen-recorder": "dist/index.js"
+    "claude-screen-recorder": "dist/index.js",
+    "claude-screen-recorder-render": "dist/render-cli.js"
   }
 }

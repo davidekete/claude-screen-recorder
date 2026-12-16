@@ -12,6 +12,8 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
+import { planFor, renderFile, pathsFor, type RenderJob } from "./edit.js";
+import type { Mark, MarkKind } from "./zooms.js";
 
 const run = promisify(execFile);
 
@@ -21,12 +23,15 @@ const OUT_DIR = process.env.RECORDINGS_DIR ?? path.join(os.homedir(), "Movies", 
 
 type Rect = { x: number; y: number; w: number; h: number };
 type WindowInfo = Rect & { id: number; app: string; title: string };
-type Mark = { t: number; label: string };
+type Point = { x: number; y: number };
 type Recording = {
   id: string;
   file: string;
   proc: ChildProcess;
   region: Rect | null;
+  scale: number;          // video pixels per point
+  cropPx: Point;          // top-left of the recorded area on screen, in pixels
+  pageOrigin: Point | null; // where the web page's (0,0) sits inside the region, in points
   startedAt: number;      // when ffmpeg was spawned
   firstFrameAt: number;   // when ffmpeg reported its first frame; marks are timed from here
   marks: Mark[];
@@ -92,8 +97,12 @@ server.registerTool("start_recording", {
       .describe("Explicit region in points, top-left origin. Overrides app/title."),
     fps: z.number().int().min(10).max(60).default(30),
     name: z.string().optional().describe("File name stem; defaults to a timestamp"),
+    page_origin: z.object({ x: z.number(), y: z.number() }).optional()
+      .describe("Where the web page's top-left corner sits inside the recorded region, in points. Lets mark take page coordinates (space: 'page')."),
+    capture_cursor: z.boolean().default(true)
+      .describe("Record the real mouse pointer. Turn off when Claude drives the browser: render_edit draws a cursor from the marks."),
   },
-}, async ({ app, title, region, fps, name }) => {
+}, async ({ app, title, region, fps, name, page_origin, capture_cursor }) => {
   const s = await readScreen();
   let rect: Rect | null = region ?? null;
   if (!rect && app) {
@@ -120,8 +129,9 @@ server.registerTool("start_recording", {
     ? ["-vf", `crop=${even(rect.w * s.scale)}:${even(rect.h * s.scale)}:${even(rect.x * s.scale)}:${even(rect.y * s.scale)}`]
     : [];
   const args = [
-    "-hide_banner", "-y",
-    "-f", "avfoundation", "-framerate", String(fps), "-capture_cursor", "1", "-capture_mouse_clicks", "1",
+    "-hide_banner", "-y", "-stats_period", "0.1", // frequent progress lines, so the first-frame time is accurate
+    "-f", "avfoundation", "-framerate", String(fps),
+    "-capture_cursor", capture_cursor ? "1" : "0", "-capture_mouse_clicks", capture_cursor ? "1" : "0",
     "-pixel_format", "nv12", "-i", `${dev}:none`,
     ...vf,
     // Hardware encoder: light on the CPU, so the capture keeps up. High bitrate keeps text sharp.
@@ -129,7 +139,12 @@ server.registerTool("start_recording", {
     file,
   ];
   const proc = spawn(FFMPEG, args, { stdio: ["pipe", "ignore", "pipe"] });
-  const rec: Recording = { id: randomUUID().slice(0, 8), file, proc, region: rect, startedAt: Date.now(), firstFrameAt: 0, marks: [], log: "" };
+  const rec: Recording = {
+    id: randomUUID().slice(0, 8), file, proc, region: rect, scale: s.scale,
+    cropPx: rect ? { x: even(rect.x * s.scale), y: even(rect.y * s.scale) } : { x: 0, y: 0 },
+    pageOrigin: page_origin ?? null,
+    startedAt: Date.now(), firstFrameAt: 0, marks: [], log: "",
+  };
   recordings.set(rec.id, rec);
 
   // Wait until frames are flowing, so the first mark lines up with the video.
@@ -153,17 +168,41 @@ server.registerTool("start_recording", {
 
 server.registerTool("mark", {
   title: "Mark a moment",
-  description: "Note what is about to happen, with its time in the recording (seconds). Call it right before each action, with where it happens, so the edit can zoom and draw a pointer there.",
+  description:
+    "Note what is about to happen, with its time in the recording (seconds). Call it right before each action. " +
+    "Give x and y (where the action happens) so render_edit can zoom there and draw the pointer: clicks and typing create zooms, " +
+    "moves and scrolls only move the pointer.",
   inputSchema: {
     id: z.string(),
-    label: z.string().describe("e.g. 'right-click MyToken.sol at 120,340 (page px)'"),
+    label: z.string().describe("e.g. 'right-click MyToken.sol'"),
+    kind: z.enum(["click", "double-click", "right-click", "type", "scroll", "move", "other"]).default("click"),
+    x: z.number().optional(),
+    y: z.number().optional(),
+    space: z.enum(["region", "screen", "page"]).default("region")
+      .describe("What x, y are measured from: 'region' = points from the recorded area's top-left, 'screen' = screen points, " +
+        "'page' = web page pixels (needs page_origin from start_recording)"),
   },
-}, async ({ id, label }) => {
+}, async ({ id, label, kind, x, y, space }) => {
   const rec = recordings.get(id);
   if (!rec) throw new Error(`No active recording ${id}`);
-  const t = +((Date.now() - rec.firstFrameAt) / 1000).toFixed(2);
-  rec.marks.push({ t, label });
-  return text({ t });
+  const ms = Date.now() - rec.firstFrameAt;
+  const mark: Mark = { t: Math.round(ms), label, kind: kind as MarkKind };
+  if (x !== undefined && y !== undefined) {
+    let pt: Point;
+    if (space === "page") {
+      if (!rec.pageOrigin) throw new Error("space 'page' needs page_origin, given to start_recording.");
+      pt = { x: rec.pageOrigin.x + x, y: rec.pageOrigin.y + y };
+    } else if (space === "screen") {
+      pt = { x: x - rec.cropPx.x / rec.scale, y: y - rec.cropPx.y / rec.scale };
+    } else {
+      pt = { x, y };
+    }
+    // Stored in video pixels, which is what the renderer works in.
+    mark.x = Math.round(pt.x * rec.scale);
+    mark.y = Math.round(pt.y * rec.scale);
+  }
+  rec.marks.push(mark);
+  return text({ t: +(ms / 1000).toFixed(2), video_px: mark.x !== undefined ? { x: mark.x, y: mark.y } : null });
 });
 
 server.registerTool("stop_recording", {
@@ -180,8 +219,71 @@ server.registerTool("stop_recording", {
   if (code === null) rec.proc.kill("SIGINT");
   recordings.delete(id);
   const marksFile = rec.file.replace(/\.mp4$/, ".marks.json");
-  await writeFile(marksFile, JSON.stringify({ file: rec.file, seconds, region_points: rec.region, marks: rec.marks }, null, 2));
+  // Mark times are in milliseconds from the first frame; positions are in video pixels.
+  await writeFile(marksFile, JSON.stringify({
+    file: rec.file, seconds, region_points: rec.region, scale: rec.scale, page_origin: rec.pageOrigin,
+    time_unit: "ms", marks: rec.marks,
+  }, null, 2));
   return text({ file: rec.file, marks_file: marksFile, seconds, marks: rec.marks, ffmpeg_exit: code });
+});
+
+// --- Editing: zoom plan and render ---
+
+server.registerTool("plan_zooms", {
+  title: "Plan zooms",
+  description:
+    "Create (or read) <name>.zooms.json for a recording: one zoom per burst of clicks or typing, from its marks. " +
+    "The file can be edited before render_edit: change start/end (ms), zoom (1-6), mode ('auto' follows the marks, " +
+    "'manual' holds target {x,y} in 0..1), snap, instant, disabled.",
+  inputSchema: {
+    file: z.string().describe("The recording's .mp4 path"),
+    zoom: z.number().min(1).max(6).optional().describe("Zoom level for new zooms; default 2"),
+    replan: z.boolean().default(false).describe("Rebuild from the marks, replacing any edits"),
+  },
+}, async ({ file, zoom, replan }) => {
+  const { path: zoomsPath, created, plan } = await planFor(FFMPEG, file, { zoom, replan });
+  return text({ zooms_file: zoomsPath, created, zooms: plan.zooms });
+});
+
+const jobs = new Map<string, RenderJob>();
+
+server.registerTool("render_edit", {
+  title: "Render edit",
+  description:
+    "Render a recording with its zooms and a drawn pointer (from the marks) into <name>.edited.mp4. " +
+    "Uses <name>.zooms.json, creating it first if needed. Runs in the background: poll render_status with the returned job id.",
+  inputSchema: {
+    file: z.string().describe("The recording's .mp4 path"),
+    output: z.string().optional(),
+    zoom: z.number().min(1).max(6).optional().describe("Zoom level, used only when the zoom plan is created"),
+    replan: z.boolean().default(false),
+    cursor: z.boolean().default(true).describe("Draw the pointer and click rings"),
+    cursor_size: z.number().min(0.5).max(4).default(1.5),
+    click_ring: z.boolean().default(true),
+  },
+}, async ({ file, output, zoom, replan, cursor, cursor_size, click_ring }) => {
+  const job: RenderJob = {
+    id: randomUUID().slice(0, 8), file, output: output ?? pathsFor(file).edited,
+    state: "running", frame: 0, total: 0, startedAt: Date.now(),
+  };
+  jobs.set(job.id, job);
+  renderFile(FFMPEG, file, { output: job.output, zoom, replan, cursor, cursorSize: cursor_size, clickRing: click_ring }, job)
+    .then(() => { job.state = "done"; })
+    .catch((e: Error) => { job.state = "failed"; job.error = e.message.slice(-3000); })
+    .finally(() => { job.finishedAt = Date.now(); });
+  return text({ job: job.id, output: job.output });
+});
+
+server.registerTool("render_status", {
+  title: "Render status",
+  description: "Progress of a render_edit job.",
+  inputSchema: { job: z.string() },
+}, async ({ job: id }) => {
+  const job = jobs.get(id);
+  if (!job) throw new Error(`No render job ${id}`);
+  const seconds = +(((job.finishedAt ?? Date.now()) - job.startedAt) / 1000).toFixed(1);
+  const percent = job.total ? Math.round((100 * job.frame) / job.total) : 0;
+  return text({ ...job, percent, seconds });
 });
 
 // Never leave ffmpeg running if Claude closes the server.
