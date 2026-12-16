@@ -1,0 +1,23 @@
+{
+  "name": "claude-screen-recorder",
+  "version": "0.1.0",
+  "description": "MCP server that lets Claude record a window on macOS",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  },
+  "type": "module",
+  "bin": {
+    "claude-screen-recorder": "dist/index.js"
+  }
+}
