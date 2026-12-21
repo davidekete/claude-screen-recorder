@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Editor</title>
+  <link rel="stylesheet" href="/editor.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="title"><span class="dot" aria-hidden="true"></span><span id="file-name">Loading…</span></div>
+    <div class="history">
+      <button id="undo" class="icon-btn" title="Undo (⌘Z)" aria-label="Undo">↶</button>
+      <button id="redo" class="icon-btn" title="Redo (⇧⌘Z)" aria-label="Redo">↷</button>
+    </div>
+    <div class="spacer"></div>
+    <span id="save-state" class="save-state" aria-live="polite"></span>
+    <div id="export-area" class="export-area">
+      <button id="export" class="primary">Export</button>
+    </div>
+  </header>
+  <div id="notes" class="notes" hidden></div>
+
+  <main class="workspace">
+    <section class="stage" aria-label="Preview">
+      <div id="preview-wrap" class="preview-wrap">
+        <canvas id="preview"></canvas>
+      </div>
+      <div class="transport">
+        <button id="to-start" class="icon-btn" title="Go to start" aria-label="Go to start">⏮</button>
+        <button id="play" class="icon-btn play" title="Play / pause (Space)" aria-label="Play">▶</button>
+        <span class="timecode"><span id="time-now">0:00.00</span><span class="muted"> / </span><span id="time-total" class="muted">0:00.00</span></span>
+      </div>
+    </section>
+
+    <aside id="inspector" class="inspector" aria-label="Settings"></aside>
+
+    <section class="timeline" aria-label="Timeline">
+      <div class="timeline-tools">
+        <button id="add-zoom" class="tool" title="Add zoom at playhead (Z)"><span class="swatch zoom"></span>Zoom</button>
+        <button id="add-text" class="tool" title="Add text at playhead (T)"><span class="swatch text"></span>Text</button>
+        <button id="split" class="tool" title="Split clip at playhead (S)">Split</button>
+        <div class="spacer"></div>
+        <label class="scale-label" for="timeline-scale">Timeline zoom</label>
+        <input id="timeline-scale" type="range" min="20" max="400" step="1" value="90">
+      </div>
+      <div class="timeline-body">
+        <div class="track-labels">
+          <div class="ruler-label"></div>
+          <div class="track-label">Clips</div>
+          <div class="track-label">Zooms</div>
+          <div class="track-label">Text</div>
+        </div>
+        <div id="timeline-scroll" class="timeline-scroll">
+          <div id="timeline-inner" class="timeline-inner">
+            <div id="ruler" class="ruler"></div>
+            <div class="lane" data-lane="clip"></div>
+            <div class="lane" data-lane="zoom"></div>
+            <div class="lane" data-lane="text"></div>
+            <div id="playhead" class="playhead"><div class="playhead-knob"></div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <video id="video" muted playsinline preload="auto" crossorigin="anonymous"></video>
+  <script type="module" src="/js/editor/app.js"></script>
+</body>
+</html>

@@ -1,11 +1,16 @@
-// Renders a recording with zooms and a drawn cursor.
-// ffmpeg decodes to raw YUV 4:2:0, each frame is resampled here with bilinear filtering (so slow pans
-// move by fractions of a pixel instead of jumping), the cursor is painted on, and ffmpeg encodes the result.
+// Renders an edit project to MP4.
+// ffmpeg decodes the recording to raw YUV 4:2:0. For each output frame we pick the source frame the
+// motion track asks for (that's how cuts and speed changes work), composite it here (background, rounded
+// recording, bilinear zoom so slow pans move by fractions of a pixel, cursor, click rings, text), and pipe
+// the result to ffmpeg's hardware encoder.
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { Spring, CAMERA_SPRING, CURSOR_SPRING, PRESS_SPRING } from "./spring.js";
-import { CameraPlanner, cursorTargetAt, positioned, pressTargetAt, type Mark, type ZoomPlan } from "./zooms.js";
+import { rename, unlink } from "node:fs/promises";
+import { backdropSampler, computeTrack, cursorShadow, rotatePolygon, roundRectDistance, ARROW_FILL, ARROW_OUTLINE, RING_COLOR } from "./motion.js";
+import { contentRect, rgb, type EditProject } from "./project.js";
+import { decodeRgba, textImage, textSpec } from "./textimage.js";
+import type { Mark } from "./zooms.js";
 
 export type VideoInfo = { width: number; height: number; fps: number; durationMs: number };
 
@@ -15,7 +20,7 @@ export async function probeVideo(ffmpeg: string, file: string): Promise<VideoInf
   proc.stderr!.on("data", (d: Buffer) => (err += d.toString()));
   await once(proc, "close");
   const video = err.split("\n").find(l => /Stream #.*Video:/.test(l));
-  const size = video?.match(/(\d{2,5})x(\d{2,5})/);
+  const size = video?.match(/,\s*(\d{2,5})x(\d{2,5})\b/) ?? video?.match(/\b(\d{2,5})x(\d{2,5})\b/);
   const fps = video?.match(/([\d.]+) fps/) ?? video?.match(/([\d.]+) tbr/);
   const dur = err.match(/Duration: (\d+):(\d+):([\d.]+)/);
   if (!size || !fps || !dur) throw new Error(`Could not read video info from ${file}:\n${err.slice(-1500)}`);
@@ -31,166 +36,322 @@ export type RenderOptions = {
   ffmpeg: string;
   input: string;
   output: string;
+  project: EditProject;
   marks: Mark[];          // positions in video pixels
-  plan: ZoomPlan;
   pointScale: number;     // video pixels per screen point (2 on Retina); sizes the cursor
-  cursor: boolean;
-  cursorSize: number;     // 1 = system size
-  clickRing: boolean;
+  assetsDir: string;      // where text images are cached
+  video?: VideoInfo;      // optional pre-probed video info to avoid probing again
   bitrate?: string;
   onProgress?: (frame: number, total: number) => void;
 };
 
-export async function renderEdit(o: RenderOptions): Promise<{ frames: number; video: VideoInfo }> {
-  const video = await probeVideo(o.ffmpeg, o.input);
-  const { width: W, height: H, fps } = video;
-  const frameMs = 1000 / fps;
-  const total = Math.max(1, Math.round((video.durationMs / 1000) * fps));
-  const ySize = W * H, cSize = (W / 2) * (H / 2), frameSize = ySize + 2 * cSize;
+type Planes = { y: Uint8Array; u: Uint8Array; v: Uint8Array };
+type OverlayImage = { x: number; y: number; w: number; h: number; Y: Uint8Array; U: Uint8Array; V: Uint8Array; A: Float32Array; Ac: Float32Array };
 
-  const camera = new CameraPlanner(o.plan.zooms, o.marks, W, H);
-  const marks = positioned(o.marks);
-  const scale = new Spring(1, CAMERA_SPRING, 0.0005);
-  const panX = new Spring(0.5, CAMERA_SPRING, 0.2 / W);
-  const panY = new Spring(0.5, CAMERA_SPRING, 0.2 / H);
-  let heldPan = { x: 0.5, y: 0.5 };
-  const start = cursorTargetAt(marks, 0);
-  const curX = new Spring(start?.x ?? W / 2, CURSOR_SPRING, 0.05);
-  const curY = new Spring(start?.y ?? H / 2, CURSOR_SPRING, 0.05);
-  const press = new Spring(1, PRESS_SPRING, 0.001);
+export async function renderProject(o: RenderOptions): Promise<{ frames: number; video: VideoInfo }> {
+  const video = o.video ?? await probeVideo(o.ffmpeg, o.input);
+  const { width: W, height: H, fps } = video;
+  const project: EditProject = { ...o.project, video: { width: W, height: H } };
+  const ySize = W * H, cw = W / 2, ch = H / 2, cSize = cw * ch, frameSize = ySize + 2 * cSize;
+
+  const track = computeTrack(project, o.marks, fps, o.pointScale);
+  const total = track.frames.length;
+  const bg = project.background;
+  const content = contentRect(project);
+  const backdrop = bg.enabled ? makeBackdrop(project) : null;
+  const overlays = await Promise.all(project.overlays.map(async ov => {
+    const png = await textImage(textSpec(ov, { width: W, height: H }), o.assetsDir);
+    return toOverlayImage(await decodeRgba(o.ffmpeg, png), ov.x * W, ov.y * H);
+  }));
 
   const dec = spawn(o.ffmpeg, [
     "-v", "error", "-i", o.input, "-map", "0:v:0", "-an",
     "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2", "-fps_mode", "cfr", "-r", String(fps),
     "-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1",
   ], { stdio: ["ignore", "pipe", "pipe"] });
+  // Encode to a side file and move it into place only when everything succeeded, so a failed or
+  // interrupted render never replaces a good one with a truncated file.
+  const partial = o.output.replace(/(\.[^./]+)?$/, ".partial$1");
   const enc = spawn(o.ffmpeg, [
     "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", `${W}x${H}`, "-r", String(fps), "-i", "pipe:0",
-    "-c:v", "h264_videotoolbox", "-b:v", o.bitrate ?? "16M", "-pix_fmt", "yuv420p", "-movflags", "+faststart", o.output,
+    "-c:v", "h264_videotoolbox", "-b:v", o.bitrate ?? "16M", "-pix_fmt", "yuv420p",
+    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+    "-movflags", "+faststart",
+    "-f", "mp4", partial,
   ], { stdio: ["pipe", "ignore", "pipe"] });
+  children.add(dec); children.add(enc);
   const logs = { dec: "", enc: "" };
+  dec.on("error", e => (logs.dec += `\n${e.message}`));
+  enc.on("error", e => (logs.enc += `\n${e.message}`));
   dec.stderr!.on("data", (d: Buffer) => (logs.dec = (logs.dec + d).slice(-4000)));
   enc.stderr!.on("data", (d: Buffer) => (logs.enc = (logs.enc + d).slice(-4000)));
   const encClosed = exitCode(enc);
   const decClosed = exitCode(dec);
   enc.stdin!.on("error", () => {}); // a dead encoder is reported through its exit code below
 
-  const renderFrame = (src: Buffer, n: number): Buffer => {
-    const t = n * frameMs;
-    const target = camera.targetAt(t);
-    if (target) heldPan = { x: target.panX, y: target.panY };
-    const want = { s: target?.scale ?? 1, x: heldPan.x, y: heldPan.y };
-    if (camera.isCutAt(t)) {
-      scale.snap(want.s); panX.snap(want.x); panY.snap(want.y);
-    } else {
-      scale.step(want.s, frameMs); panX.step(want.x, frameMs); panY.step(want.y, frameMs);
-    }
-    const s = Math.max(1, scale.value);
-    const left = panX.value * W * (1 - 1 / s);
-    const top = panY.value * H * (1 - 1 / s);
-
-    let out: Buffer;
-    if (s < 1.0005) {
-      out = Buffer.from(src);
-    } else {
-      out = Buffer.allocUnsafe(frameSize);
-      resample(src, 0, W, H, out, 0, W, H, left, top, 1 / s);
-      resample(src, ySize, W / 2, H / 2, out, ySize, W / 2, H / 2, left / 2, top / 2, 1 / s);
-      resample(src, ySize + cSize, W / 2, H / 2, out, ySize + cSize, W / 2, H / 2, left / 2, top / 2, 1 / s);
-    }
-
-    if (o.cursor && marks.length) {
-      const toOut = (x: number, y: number) => ({ x: (x - left) * s, y: (y - top) * s });
-      if (o.clickRing) {
-        for (const m of marks) {
-          const age = t - m.t;
-          if (age < 0 || age > RING_MS || m.kind === "move" || m.kind === "scroll" || m.kind === "type") continue;
-          const p = age / RING_MS;
-          const c = toOut(m.x, m.y);
-          const unit = o.pointScale * s;
-          paintRing(out, W, H, c.x, c.y, (5 + 20 * (1 - (1 - p) ** 3)) * unit, 1.6 * unit, 0.55 * (1 - p));
-        }
-      }
-      const aim = cursorTargetAt(marks, t)!;
-      const pos = toOut(curX.step(aim.x, frameMs), curY.step(aim.y, frameMs));
-      const k = o.pointScale * o.cursorSize * s * press.step(pressTargetAt(marks, t), frameMs);
-      paintCursor(out, W, H, pos.x, pos.y, k);
-    }
-    return out;
-  };
-
-  let n = 0;
-  let frame = Buffer.allocUnsafe(frameSize);
-  let filled = 0;
-  try {
+  // Source frames arrive in order; each output frame takes the newest one at or before its source time.
+  async function* sourceFrames() {
+    let frame = Buffer.allocUnsafe(frameSize);
+    let filled = 0;
     for await (const chunk of dec.stdout as AsyncIterable<Buffer>) {
       for (let off = 0; off < chunk.length;) {
         const take = Math.min(frameSize - filled, chunk.length - off);
         chunk.copy(frame, filled, off, off + take);
         filled += take; off += take;
-        if (filled < frameSize) continue;
-        const out = renderFrame(frame, n++);
-        filled = 0;
-        if (!enc.stdin!.write(out)) await Promise.race([once(enc.stdin!, "drain"), encClosed]);
-        if (enc.exitCode !== null) throw new Error("encoder stopped early");
-        if (n % 15 === 0) o.onProgress?.(n, total);
+        if (filled === frameSize) {
+          yield frame;
+          frame = Buffer.allocUnsafe(frameSize);
+          filled = 0;
+        }
       }
     }
+  }
+
+  const composite = (src: Buffer, n: number): Buffer => {
+    const st = track.frames[n];
+    const s = st.scale, L = st.left, T = st.top, step = 1 / s;
+    const out = Buffer.allocUnsafe(frameSize);
+    const dst: Planes = { y: out.subarray(0, ySize), u: out.subarray(ySize, ySize + cSize), v: out.subarray(ySize + cSize) };
+    const srcP: Planes = { y: src.subarray(0, ySize), u: src.subarray(ySize, ySize + cSize), v: src.subarray(ySize + cSize) };
+    const still = s < 1.0005;
+
+    if (!backdrop) {
+      // The recording fills the frame: zoom it directly.
+      if (still) src.copy(out);
+      else {
+        resample(srcP.y, W, H, dst.y, W, H, L, T, step);
+        resample(srcP.u, cw, ch, dst.u, cw, ch, L / 2, T / 2, step);
+        resample(srcP.v, cw, ch, dst.v, cw, ch, L / 2, T / 2, step);
+      }
+    } else {
+      if (still) { dst.y.set(backdrop.y); dst.u.set(backdrop.u); dst.v.set(backdrop.v); }
+      else {
+        resample(backdrop.y, W, H, dst.y, W, H, L, T, step);
+        resample(backdrop.u, cw, ch, dst.u, cw, ch, L / 2, T / 2, step);
+        resample(backdrop.v, cw, ch, dst.v, cw, ch, L / 2, T / 2, step);
+      }
+      const rx = (content.x - L) * s, ry = (content.y - T) * s, rw = content.width * s, rh = content.height * s;
+      const r = Math.min(bg.radius * s, rw / 2, rh / 2);
+      const vstep = 1 / (s * content.f);
+      const x0 = (L - content.x) / content.f, y0 = (T - content.y) / content.f;
+      drawContent(srcP.y, W, H, dst.y, W, H, rx, ry, rw, rh, r, x0, y0, vstep);
+      drawContent(srcP.u, cw, ch, dst.u, cw, ch, rx / 2, ry / 2, rw / 2, rh / 2, r / 2, x0 / 2, y0 / 2, vstep);
+      drawContent(srcP.v, cw, ch, dst.v, cw, ch, rx / 2, ry / 2, rw / 2, rh / 2, r / 2, x0 / 2, y0 / 2, vstep);
+    }
+
+    for (const ring of st.rings) {
+      paintRing(out, W, H, (ring.x - L) * s, (ring.y - T) * s, ring.radius * s, ring.thickness * s, ring.opacity);
+    }
+    if (st.cursor) paintCursor(out, W, H, (st.cursor.x - L) * s, (st.cursor.y - T) * s, st.cursor.scale * s, st.cursor.press, st.cursor.angle);
+    for (const { index, alpha } of st.overlays) blendOverlay(out, W, H, overlays[index], alpha);
+    return out;
+  };
+
+  let n = 0;
+  let killedDecoder = false;
+  try {
+    const frames = sourceFrames();
+    let current: Buffer | null = null;
+    let currentIndex = -1;
+    let ended = false;
+    for (; n < total; n++) {
+      const want = Math.round((track.frames[n].src * fps) / 1000);
+      while (!ended && currentIndex < want) {
+        const r = await frames.next();
+        if (r.done) { ended = true; break; }
+        current = r.value;
+        currentIndex++;
+      }
+      if (!current) throw new Error("no frames decoded");
+      const out = composite(current, n);
+      if (!enc.stdin!.write(out)) await Promise.race([once(enc.stdin!, "drain"), encClosed]);
+      if (enc.exitCode !== null) throw new Error("encoder stopped early");
+      if (n % 15 === 0) o.onProgress?.(n, total);
+    }
     enc.stdin!.end();
+    if (dec.exitCode === null) { killedDecoder = true; dec.kill("SIGKILL"); } // the rest of the recording was cut
+    dec.stdout!.destroy(); // drop frames nobody will read; otherwise the decoder's "close" never fires and the render hangs
   } catch (e) {
     dec.kill("SIGKILL");
+    dec.stdout?.destroy();
     enc.kill("SIGKILL");
+    await Promise.all([decClosed, encClosed]);
+    await unlink(partial).catch(() => {});
     throw new Error(`Render failed at frame ${n}: ${(e as Error).message}\n${logs.dec}${logs.enc}`.trim());
+  } finally {
+    children.delete(dec); children.delete(enc);
   }
   const [dc, ec] = await Promise.all([decClosed, encClosed]);
-  if (dc !== 0) throw new Error(`ffmpeg could not decode ${o.input} (exit ${dc}):\n${logs.dec}`);
-  if (ec !== 0) throw new Error(`ffmpeg could not encode ${o.output} (exit ${ec}):\n${logs.enc}`);
-  if (n === 0) throw new Error(`No frames decoded from ${o.input}.`);
-  o.onProgress?.(n, n);
-  return { frames: n, video };
+  const failure = dc !== 0 && !killedDecoder ? `ffmpeg could not decode ${o.input} (exit ${dc}):\n${logs.dec}`
+    : ec !== 0 ? `ffmpeg could not encode ${o.output} (exit ${ec}):\n${logs.enc}` : null;
+  if (failure) {
+    await unlink(partial).catch(() => {});
+    throw new Error(failure);
+  }
+  await rename(partial, o.output);
+  o.onProgress?.(total, total);
+  return { frames: total, video };
 }
 
+/** ffmpeg processes of renders in progress, so the server can stop them when it exits. */
+export const children = new Set<ChildProcess>();
+
 const exitCode = (p: ChildProcess) =>
-  p.exitCode !== null ? Promise.resolve(p.exitCode) : new Promise<number | null>(res => p.once("close", code => res(code)));
+  p.exitCode !== null ? Promise.resolve(p.exitCode) : new Promise<number | null>(res => {
+    p.once("close", code => res(code));
+    p.once("error", () => res(-1));
+  });
+
+// --- Colour ---------------------------------------------------------------------------------------
+
+/** sRGB (0..255) to BT.709 video-range YUV. */
+function toYuv(r: number, g: number, b: number): [number, number, number] {
+  r /= 255; g /= 255; b /= 255;
+  return [
+    16 + 219 * (0.2126 * r + 0.7152 * g + 0.0722 * b),
+    128 + 224 * (-0.1146 * r - 0.3854 * g + 0.5 * b),
+    128 + 224 * (0.5 * r - 0.4542 * g - 0.0458 * b),
+  ];
+}
+
+/** The background at 1×: gradient plus the soft shadow under the recording, as YUV planes. */
+function makeBackdrop(project: EditProject): Planes {
+  const { width: W, height: H } = project.video;
+  const sample = backdropSampler(project);
+  const y = new Uint8Array(W * H), u = new Float32Array((W / 2) * (H / 2)), v = new Float32Array((W / 2) * (H / 2));
+  for (let j = 0; j < H; j++) {
+    for (let i = 0; i < W; i++) {
+      const [Y, U, V] = toYuv(...sample(i + 0.5, j + 0.5));
+      y[j * W + i] = Y + 0.5;
+      const ci = (j >> 1) * (W / 2) + (i >> 1);
+      u[ci] += U / 4; v[ci] += V / 4;
+    }
+  }
+  return { y, u: Uint8Array.from(u, x => x + 0.5), v: Uint8Array.from(v, x => x + 0.5) };
+}
+
+function toOverlayImage(img: { width: number; height: number; data: Buffer }, cx: number, cy: number): OverlayImage {
+  // Pad up to even dimensions so odd-sized text boxes never lose a 1px edge.
+  const w = (img.width + 1) & ~1, h = (img.height + 1) & ~1;
+  const Y = new Uint8Array(w * h), A = new Float32Array(w * h);
+  const U = new Uint8Array((w / 2) * (h / 2)), V = new Uint8Array((w / 2) * (h / 2)), Ac = new Float32Array((w / 2) * (h / 2));
+  const uAcc = new Float32Array(U.length), vAcc = new Float32Array(V.length);
+  for (let j = 0; j < img.height; j++) {
+    for (let i = 0; i < img.width; i++) {
+      const p = (j * img.width + i) * 4;
+      const a = img.data[p + 3] / 255;
+      const [y, u, v] = toYuv(img.data[p], img.data[p + 1], img.data[p + 2]);
+      Y[j * w + i] = y + 0.5;
+      A[j * w + i] = a;
+      const ci = (j >> 1) * (w / 2) + (i >> 1);
+      Ac[ci] += a / 4; uAcc[ci] += (u * a) / 4; vAcc[ci] += (v * a) / 4;
+    }
+  }
+  for (let i = 0; i < U.length; i++) {
+    U[i] = Ac[i] > 0 ? uAcc[i] / Ac[i] + 0.5 : 128;
+    V[i] = Ac[i] > 0 ? vAcc[i] / Ac[i] + 0.5 : 128;
+  }
+  // Even position so the chroma grid lines up.
+  return { x: Math.round((cx - img.width / 2) / 2) * 2, y: Math.round((cy - img.height / 2) / 2) * 2, w, h, Y, U, V, A, Ac };
+}
+
+function blendOverlay(frame: Buffer, W: number, H: number, img: OverlayImage, alpha: number) {
+  const cw = W / 2, uOff = W * H, vOff = uOff + cw * (H / 2);
+  for (let j = 0; j < img.h; j++) {
+    const fy = img.y + j;
+    if (fy < 0 || fy >= H) continue;
+    for (let i = 0; i < img.w; i++) {
+      const fx = img.x + i;
+      if (fx < 0 || fx >= W) continue;
+      const a = img.A[j * img.w + i] * alpha;
+      if (a <= 0) continue;
+      const k = fy * W + fx;
+      frame[k] = frame[k] + (img.Y[j * img.w + i] - frame[k]) * a + 0.5;
+    }
+  }
+  const iw = img.w / 2;
+  for (let j = 0; j < img.h / 2; j++) {
+    const fy = img.y / 2 + j;
+    if (fy < 0 || fy >= H / 2) continue;
+    for (let i = 0; i < iw; i++) {
+      const fx = img.x / 2 + i;
+      if (fx < 0 || fx >= cw) continue;
+      const a = img.Ac[j * iw + i] * alpha;
+      if (a <= 0) continue;
+      const k = fy * cw + fx;
+      frame[uOff + k] = frame[uOff + k] + (img.U[j * iw + i] - frame[uOff + k]) * a + 0.5;
+      frame[vOff + k] = frame[vOff + k] + (img.V[j * iw + i] - frame[vOff + k]) * a + 0.5;
+    }
+  }
+}
 
 // --- Resampling -----------------------------------------------------------------------------------
 
-/** Fill a destination plane by sampling the source at (x0 + (i+0.5)·step − 0.5, y0 + (j+0.5)·step − 0.5). */
-function resample(src: Buffer, srcOff: number, sw: number, sh: number, dst: Buffer, dstOff: number,
-                  dw: number, dh: number, x0: number, y0: number, step: number) {
+/** Fill a whole destination plane by sampling the source at (x0 + (i+0.5)·step − 0.5, y0 + (j+0.5)·step − 0.5). */
+function resample(src: Uint8Array, sw: number, sh: number, dst: Uint8Array, dw: number, dh: number,
+                  x0: number, y0: number, step: number) {
   const xi0 = new Int32Array(dw), xi1 = new Int32Array(dw), fx = new Float32Array(dw);
   for (let i = 0; i < dw; i++) {
     const sx = Math.min(Math.max(x0 + (i + 0.5) * step - 0.5, 0), sw - 1);
     const i0 = Math.floor(sx);
-    xi0[i] = i0;
-    xi1[i] = Math.min(i0 + 1, sw - 1);
-    fx[i] = sx - i0;
+    xi0[i] = i0; xi1[i] = Math.min(i0 + 1, sw - 1); fx[i] = sx - i0;
   }
-  let o = dstOff;
+  let o = 0;
   for (let j = 0; j < dh; j++) {
     const sy = Math.min(Math.max(y0 + (j + 0.5) * step - 0.5, 0), sh - 1);
-    const j0 = Math.floor(sy);
-    const fy = sy - j0;
-    const rowA = srcOff + j0 * sw;
-    const rowB = srcOff + Math.min(j0 + 1, sh - 1) * sw;
+    const j0 = Math.floor(sy), fy = sy - j0;
+    const rowA = j0 * sw, rowB = Math.min(j0 + 1, sh - 1) * sw;
     for (let i = 0; i < dw; i++) {
-      const a = src[rowA + xi0[i]], b = src[rowA + xi1[i]];
-      const c = src[rowB + xi0[i]], d = src[rowB + xi1[i]];
-      const f = fx[i];
-      const top = a + (b - a) * f;
-      const bottom = c + (d - c) * f;
+      const a = src[rowA + xi0[i]], b = src[rowA + xi1[i]], c = src[rowB + xi0[i]], d = src[rowB + xi1[i]];
+      const top = a + (b - a) * fx[i], bottom = c + (d - c) * fx[i];
       dst[o++] = top + (bottom - top) * fy + 0.5;
     }
   }
 }
 
-// --- Painting into YUV 4:2:0 (video range) ----------------------------------------------------------
+/**
+ * Draw the recording into a rounded rectangle (rx, ry, rw, rh) of the destination, blending the
+ * anti-aliased edges and corners over what's already there (the background).
+ */
+function drawContent(src: Uint8Array, sw: number, sh: number, dst: Uint8Array, dw: number, dh: number,
+                     rx: number, ry: number, rw: number, rh: number, r: number, x0: number, y0: number, step: number) {
+  const i0 = Math.max(0, Math.floor(rx)), i1 = Math.min(dw, Math.ceil(rx + rw));
+  const j0 = Math.max(0, Math.floor(ry)), j1 = Math.min(dh, Math.ceil(ry + rh));
+  if (i1 <= i0 || j1 <= j0) return;
+  const n = i1 - i0;
+  const xa = new Int32Array(n), xb = new Int32Array(n), fx = new Float32Array(n), xEdge = new Uint8Array(n);
+  const edge = Math.max(r, 1) + 1;
+  for (let k = 0; k < n; k++) {
+    const i = i0 + k;
+    const sx = Math.min(Math.max(x0 + (i + 0.5) * step - 0.5, 0), sw - 1);
+    const a = Math.floor(sx);
+    xa[k] = a; xb[k] = Math.min(a + 1, sw - 1); fx[k] = sx - a;
+    xEdge[k] = i + 0.5 < rx + edge || i + 0.5 > rx + rw - edge ? 1 : 0;
+  }
+  for (let j = j0; j < j1; j++) {
+    const sy = Math.min(Math.max(y0 + (j + 0.5) * step - 0.5, 0), sh - 1);
+    const ya = Math.floor(sy), fy = sy - ya;
+    const rowA = ya * sw, rowB = Math.min(ya + 1, sh - 1) * sw;
+    const yEdge = j + 0.5 < ry + edge || j + 0.5 > ry + rh - edge;
+    let o = j * dw + i0;
+    for (let k = 0; k < n; k++, o++) {
+      const a = src[rowA + xa[k]], b = src[rowA + xb[k]], c = src[rowB + xa[k]], d = src[rowB + xb[k]];
+      const top = a + (b - a) * fx[k], bottom = c + (d - c) * fx[k];
+      const value = top + (bottom - top) * fy;
+      if (!yEdge && !xEdge[k]) { dst[o] = value + 0.5; continue; }
+      const cover = Math.min(1, Math.max(0, 0.5 - roundRectDistance(i0 + k + 0.5, j + 0.5, rx, ry, rw, rh, r)));
+      if (cover <= 0) continue;
+      dst[o] = dst[o] + (value - dst[o]) * cover + 0.5;
+    }
+  }
+}
+
+// --- Painting into YUV 4:2:0 ------------------------------------------------------------------------
 
 type Yuv = [number, number, number];
 const WHITE: Yuv = [235, 128, 128];
 const BLACK: Yuv = [16, 128, 128];
-const RING: Yuv = [122, 186, 92];   // a clear blue
-const RING_MS = 450;
+const RING: Yuv = toYuv(...rgb(RING_COLOR));
 
 /**
  * Blend a colour into the frame inside a pixel box, using `coverage(x, y)` (0..1, at pixel centres)
@@ -225,9 +386,6 @@ function paint(frame: Buffer, W: number, H: number, box: [number, number, number
   }
 }
 
-// Arrow pointer, in points, tip at (0, 0). Drawn here rather than taken from macOS.
-const ARROW_OUTLINE: [number, number][] = [[0, 0], [0, 17], [4, 13.2], [6.8, 19.6], [9.6, 18.4], [6.9, 12.2], [12.2, 12.2]];
-const ARROW_FILL: [number, number][] = [[1.2, 2.9], [1.2, 14.2], [4.3, 11.2], [7.4, 18.1], [8.2, 17.7], [5.1, 10.9], [9.3, 10.9]];
 const SUB = [1 / 6, 1 / 2, 5 / 6]; // 3×3 supersampling for smooth edges
 
 function inside(poly: [number, number][], x: number, y: number) {
@@ -239,21 +397,67 @@ function inside(poly: [number, number][], x: number, y: number) {
   return hit;
 }
 
-function polygonCoverage(poly: [number, number][], ox: number, oy: number, k: number) {
-  return (px: number, py: number) => {
-    let n = 0;
-    for (const sy of SUB) for (const sx of SUB) if (inside(poly, (px - 0.5 + sx - ox) / k, (py - 0.5 + sy - oy) / k)) n++;
-    return n / 9;
-  };
+// ox, oy: where the mask's top-left pixel sits relative to the shape's origin (negative when a shape
+// reaches left of or above it, like a tilted pointer).
+type Mask = { w: number; h: number; alpha: Float32Array; ox?: number; oy?: number };
+
+/** Coverage of a polygon (in points, scaled by k) offset by a sub-pixel amount, as an alpha mask. */
+function polygonMask(poly: [number, number][], k: number, fx: number, fy: number, w: number, h: number, ox = 0, oy = 0): Mask {
+  const alpha = new Float32Array(w * h);
+  let maxX = -Infinity, maxY = -Infinity;
+  for (const [x, y] of poly) { maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); }
+  for (let j = 0; j < h; j++) {
+    if ((j + oy - fy) / k > maxY + 1) break;
+    for (let i = 0; i < w; i++) {
+      if ((i + ox - fx) / k > maxX + 1) break;
+      let n = 0;
+      for (const sy of SUB) for (const sx of SUB) if (inside(poly, (i + ox + sx - fx) / k, (j + oy + sy - fy) / k)) n++;
+      alpha[j * w + i] = n / 9;
+    }
+  }
+  return { w, h, alpha, ox, oy };
 }
 
-/** Cursor with its tip at (x, y); `k` is output pixels per point. */
-function paintCursor(frame: Buffer, W: number, H: number, x: number, y: number, k: number) {
-  const box: [number, number, number, number] = [x - 2, y - 2, x + 13 * k + 2, y + 21 * k + 2];
-  const shadow = Math.max(1, 0.8 * k);
-  paint(frame, W, H, [box[0], box[1], box[2] + shadow, box[3] + shadow], BLACK, 0.25, polygonCoverage(ARROW_OUTLINE, x, y + shadow, k));
-  paint(frame, W, H, box, WHITE, 1, polygonCoverage(ARROW_OUTLINE, x, y, k));
-  paint(frame, W, H, box, BLACK, 1, polygonCoverage(ARROW_FILL, x, y, k));
+// The cursor is redrawn every frame, so its masks are cached by size and sub-pixel offset.
+const cursorMasks = new Map<string, { outline: Mask; fill: Mask }>();
+
+function cursorMask(k: number, fx: number, fy: number, angle: number) {
+  const key = `${k.toFixed(2)}:${fx}:${fy}:${angle}`;
+  let m = cursorMasks.get(key);
+  if (!m) {
+    if (cursorMasks.size > 400) cursorMasks.clear();
+    const outlinePoly = rotatePolygon(ARROW_OUTLINE, angle), fillPoly = rotatePolygon(ARROW_FILL, angle);
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const [px, py] of outlinePoly) {
+      minX = Math.min(minX, px); minY = Math.min(minY, py); maxX = Math.max(maxX, px); maxY = Math.max(maxY, py);
+    }
+    const ox = Math.floor(minX * k) - 1, oy = Math.floor(minY * k) - 1;
+    const w = Math.ceil(maxX * k) - ox + 3, h = Math.ceil(maxY * k) - oy + 3;
+    m = { outline: polygonMask(outlinePoly, k, fx, fy, w, h, ox, oy), fill: polygonMask(fillPoly, k, fx, fy, w, h, ox, oy) };
+    cursorMasks.set(key, m);
+  }
+  return m;
+}
+
+function paintMask(frame: Buffer, W: number, H: number, x0: number, y0: number, mask: Mask, color: Yuv, opacity: number) {
+  paint(frame, W, H, [x0, y0, x0 + mask.w, y0 + mask.h], color, opacity, (px, py) => {
+    const i = Math.floor(px) - x0, j = Math.floor(py) - y0;
+    return i >= 0 && j >= 0 && i < mask.w && j < mask.h ? mask.alpha[j * mask.w + i] : 0;
+  });
+}
+
+/** Cursor with its tip at (x, y); `k` is output pixels per point; `press` (0..1) tucks the shadow in;
+ *  `angle` leans it clockwise around the tip, in degrees. */
+function paintCursor(frame: Buffer, W: number, H: number, x: number, y: number, k: number, press = 0, angle = 0) {
+  const q = (v: number) => Math.round((v - Math.floor(v)) * 4) / 4; // quarter-pixel positioning
+  const x0 = Math.floor(x), y0 = Math.floor(y);
+  const { outline, fill } = cursorMask(Math.round(k * 50) / 50, q(x), q(y), Math.round(angle * 2) / 2);
+  const mx = x0 + (outline.ox ?? 0), my = y0 + (outline.oy ?? 0);
+  const sh = cursorShadow(press);
+  const shadow = Math.max(press > 0.5 ? 0 : 1, Math.round(sh.offset * k));
+  paintMask(frame, W, H, mx, my + shadow, outline, BLACK, sh.opacity);
+  paintMask(frame, W, H, mx, my, outline, WHITE, 1);
+  paintMask(frame, W, H, mx, my, fill, BLACK, 1);
 }
 
 function paintRing(frame: Buffer, W: number, H: number, cx: number, cy: number, radius: number, thickness: number, opacity: number) {
