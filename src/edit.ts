@@ -1,16 +1,27 @@
-// Files around a recording, and the zoom plan / render steps that use them:
-//   name.mp4          the recording
-//   name.marks.json   written by stop_recording
-//   name.zooms.json   the zoom plan: generated once, then safe to edit by hand
-//   name.edited.mp4   the render
+// Files around a recording, and the steps that use them:
+//   name.mp4            the recording
+//   name.marks.json     written by stop_recording
+//   name.edit.json      the edit: cuts, speeds, zooms, text, background, cursor. Safe to edit by hand
+//   name.edit-assets/   cached text images
+//   name.edited.mp4     the render
+// (name.zooms.json from version 0.2 is read once, to start the edit project.)
 
-import { readFile, writeFile, access } from "node:fs/promises";
-import { renderEdit, probeVideo } from "./render.js";
-import { planZooms, readPlan, ZOOM, type Mark, type ZoomPlan } from "./zooms.js";
+import { readFile, writeFile, access, stat, rename, unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { renderProject, probeVideo, type VideoInfo } from "./render.js";
+import { planZooms, readPlan, ZOOM, type Mark } from "./zooms.js";
+import { defaultProject, normalizeProject, type CameraSettings, type CursorSettings, type EditProject } from "./project.js";
 
 export const pathsFor = (file: string) => {
   const stem = file.replace(/\.mp4$/i, "");
-  return { marks: `${stem}.marks.json`, zooms: `${stem}.zooms.json`, edited: `${stem}.edited.mp4` };
+  return {
+    marks: `${stem}.marks.json`,
+    project: `${stem}.edit.json`,
+    assets: `${stem}.edit-assets`,
+    edited: `${stem}.edited.mp4`,
+    legacyZooms: `${stem}.zooms.json`,
+  };
 };
 
 const exists = (p: string) => access(p).then(() => true, () => false);
@@ -23,31 +34,102 @@ export type MarksFile = {
   marks: Mark[];            // x, y in video pixels
 };
 
-export async function readMarks(file: string): Promise<MarksFile> {
+export async function readMarks(file: string): Promise<MarksFile | null> {
   const p = pathsFor(file).marks;
-  if (!(await exists(p))) throw new Error(`No marks file at ${p}. It is written by stop_recording.`);
+  if (!(await exists(p))) return null;
   const data = JSON.parse(await readFile(p, "utf8")) as MarksFile;
   if (!Array.isArray(data.marks)) throw new Error(`${p} has no marks array.`);
+  data.marks = data.marks.filter(m => m && typeof m === "object" && Number.isFinite(m.t));
   // Files from version 0.1 stored mark times in seconds.
   if (data.time_unit !== "ms") data.marks = data.marks.map(m => ({ ...m, t: m.t * 1000 }));
   return data;
 }
 
-/** Return the zoom plan for a recording, creating it from the marks if there is none yet (or `replan`). */
-export async function planFor(ffmpeg: string, file: string, opts: { zoom?: number; replan?: boolean } = {}) {
-  const { zooms: zoomsPath } = pathsFor(file);
-  if (!opts.replan && (await exists(zoomsPath))) {
-    return { path: zoomsPath, created: false, plan: readPlan(JSON.parse(await readFile(zoomsPath, "utf8"))) };
-  }
-  const [{ marks }, video] = await Promise.all([readMarks(file), probeVideo(ffmpeg, file)]);
-  const plan: ZoomPlan = {
-    version: 1,
-    video: { width: video.width, height: video.height },
-    zooms: planZooms(marks, video.durationMs, opts.zoom ?? ZOOM.level),
-  };
-  await writeFile(zoomsPath, JSON.stringify(plan, null, 2));
-  return { path: zoomsPath, created: true, plan };
+/** Identifies the recording a project was made for, so a new take with the same name starts fresh. */
+export type Fingerprint = { bytes: number; modified: number };
+async function fingerprint(file: string): Promise<Fingerprint> {
+  const s = await stat(file);
+  return { bytes: s.size, modified: Math.round(s.mtimeMs) };
 }
+const sameTake = (a: Fingerprint, b: Fingerprint) => a.bytes === b.bytes && a.modified === b.modified;
+
+/** Thrown when saving an edit made for a take that has since been replaced by a new recording. */
+export class StaleEditError extends Error {
+  constructor() { super("The recording changed since this edit was loaded. Reload to start editing the new take."); }
+}
+
+export type Session = {
+  file: string; video: VideoInfo; marks: Mark[]; pointScale: number; project: EditProject; notes: string[];
+  source: Fingerprint;      // the take this session was loaded for
+};
+
+/** Load (or create) everything needed to edit or render a recording. */
+export async function loadSession(ffmpeg: string, file: string, opts: { zoom?: number; replan?: boolean } = {}): Promise<Session> {
+  const paths = pathsFor(file);
+  const [video, marksFile, source] = await Promise.all([probeVideo(ffmpeg, file), readMarks(file), fingerprint(file)]);
+  const marks = marksFile?.marks ?? [];
+  const notes: string[] = [];
+  const plan = () => planZooms(marks, video.durationMs, opts.zoom ?? ZOOM.level);
+
+  let project: EditProject | null = null;
+  let changed = false;
+  if (await exists(paths.project)) {
+    const saved = JSON.parse(await readFile(paths.project, "utf8"));
+    if (saved?.source && !sameTake(saved.source, source)) {
+      const kept = paths.project.replace(/\.json$/, `.previous-${Date.now()}.json`);
+      await rename(paths.project, kept);
+      notes.push(`The recording changed since the edit was made, so a new edit was started. The old one is in ${kept}.`);
+    } else {
+      project = normalizeProject(saved, video.durationMs);
+    }
+  }
+  if (!project) {
+    let zooms = null;
+    if (await exists(paths.legacyZooms)) {
+      const [zs, vs] = await Promise.all([stat(paths.legacyZooms), stat(file)]);
+      if (zs.mtimeMs >= vs.mtimeMs) zooms = readPlan(JSON.parse(await readFile(paths.legacyZooms, "utf8"))).zooms;
+    }
+    project = defaultProject({ width: video.width, height: video.height }, video.durationMs, zooms ?? plan());
+    changed = true;
+  }
+  if (opts.replan) {
+    project.zooms = plan();
+    changed = true;
+  }
+  project.video = { width: video.width, height: video.height };
+  if (changed) await saveProject(file, project, source);
+  return { file, video, marks, pointScale: marksFile?.scale ?? 2, project, notes, source };
+}
+
+const saveQueues = new Map<string, Promise<void>>();
+
+/**
+ * Atomically write the project file, serialized per recording so concurrent saves never corrupt it.
+ * Pass `take` (the session's fingerprint) to refuse saving an old take's edit over a new recording.
+ */
+export function saveProject(file: string, project: EditProject, take?: Fingerprint): Promise<void> {
+  const target = path.resolve(pathsFor(file).project);
+  const prev = saveQueues.get(target) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(async () => {
+    const tmp = `${target}.tmp-${randomUUID().slice(0, 8)}`;
+    const current = await fingerprint(file);
+    if (take && !sameTake(take, current)) throw new StaleEditError();
+    const payload = JSON.stringify({ ...project, source: current }, null, 2);
+    try {
+      await writeFile(tmp, payload);
+      await rename(tmp, target);
+    } catch (e) {
+      await unlink(tmp).catch(() => {});
+      throw e;
+    }
+  });
+  saveQueues.set(target, next);
+  const done = () => { if (saveQueues.get(target) === next) saveQueues.delete(target); };
+  next.then(done, done);  // the caller handles the rejection; this branch must not leave one unhandled
+  return next;
+}
+
+// --- Render jobs ----------------------------------------------------------------------------------
 
 export type RenderJob = {
   id: string;
@@ -59,27 +141,77 @@ export type RenderJob = {
   startedAt: number;
   finishedAt?: number;
   error?: string;
-  zooms?: number;
 };
 
-export type EditOptions = {
-  output?: string; zoom?: number; replan?: boolean; cursor?: boolean; cursorSize?: number; clickRing?: boolean;
+export type RenderOptions = {
+  output?: string;
+  zoom?: number;
+  replan?: boolean;
+  cursor?: Partial<CursorSettings>;   // overrides saved into the edit before rendering
+  camera?: Partial<CameraSettings>;   // zoom animation style override, saved the same way
+  session?: Session;                  // optional pre-loaded session to avoid re-probing
   onProgress?: (frame: number, total: number) => void;
 };
 
-export async function renderFile(ffmpeg: string, file: string, opts: EditOptions, job?: RenderJob) {
-  const [{ plan }, marksFile] = await Promise.all([planFor(ffmpeg, file, opts), readMarks(file)]);
-  if (job) job.zooms = plan.zooms.filter(z => !z.disabled).length;
-  return renderEdit({
+const jobs = new Map<string, RenderJob>();
+export const getJob = (id: string) => jobs.get(id);
+/** The render currently writing to `output`, if any. */
+export const runningJobFor = (output: string) =>
+  [...jobs.values()].find(j => j.state === "running" && j.output === path.resolve(output));
+
+function pruneJobs() {
+  if (jobs.size <= 100) return;
+  for (const [id, job] of jobs) {
+    if (job.state !== "running") jobs.delete(id);
+    if (jobs.size <= 100) break;
+  }
+}
+
+/** Render in the background. A render already running to the same output is returned instead of a second one. */
+export function startRender(ffmpeg: string, file: string, opts: RenderOptions = {}): RenderJob {
+  const resolvedInput = path.resolve(file);
+  const output = path.resolve(opts.output ?? pathsFor(file).edited);
+  if (output === resolvedInput) {
+    throw new Error("Render output path must be different from the input recording.");
+  }
+  const running = [...jobs.values()].find(j => j.state === "running" && j.output === output);
+  if (running) return running;
+  pruneJobs();
+  const job: RenderJob = { id: randomUUID().slice(0, 8), file: resolvedInput, output, state: "running", frame: 0, total: 0, startedAt: Date.now() };
+  jobs.set(job.id, job);
+  renderFile(ffmpeg, resolvedInput, { ...opts, output }, job)
+    .then(() => { job.state = "done"; })
+    .catch((e: Error) => { job.state = "failed"; job.error = e.message.slice(-3000); })
+    .finally(() => { job.finishedAt = Date.now(); });
+  return job;
+}
+
+export async function renderFile(ffmpeg: string, file: string, opts: RenderOptions, job?: RenderJob) {
+  const resolvedInput = path.resolve(file);
+  const output = path.resolve(opts.output ?? pathsFor(file).edited);
+  if (output === resolvedInput) {
+    throw new Error("Render output path must be different from the input recording.");
+  }
+  const session = opts.session ?? await loadSession(ffmpeg, file, opts);
+  const overrides = Object.fromEntries(Object.entries(opts.cursor ?? {}).filter(([, v]) => v !== undefined));
+  const cameraOverrides = Object.fromEntries(Object.entries(opts.camera ?? {}).filter(([, v]) => v !== undefined));
+  if (Object.keys(overrides).length || Object.keys(cameraOverrides).length) {
+    session.project = normalizeProject({
+      ...session.project,
+      cursor: { ...session.project.cursor, ...overrides },
+      camera: { ...session.project.camera, ...cameraOverrides },
+    }, session.video.durationMs);
+    await saveProject(file, session.project, session.source);
+  }
+  return renderProject({
     ffmpeg,
     input: file,
-    output: opts.output ?? pathsFor(file).edited,
-    marks: marksFile.marks,
-    plan,
-    pointScale: marksFile.scale ?? 2,
-    cursor: opts.cursor ?? true,
-    cursorSize: opts.cursorSize ?? 1.5,
-    clickRing: opts.clickRing ?? true,
+    output,
+    project: session.project,
+    marks: session.marks,
+    pointScale: session.pointScale,
+    assetsDir: pathsFor(file).assets,
+    video: session.video,
     onProgress: (frame, total) => {
       if (job) { job.frame = frame; job.total = total; }
       opts.onProgress?.(frame, total);

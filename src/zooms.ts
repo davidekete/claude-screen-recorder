@@ -6,6 +6,7 @@ export type Mark = { t: number; label: string; kind?: MarkKind; x?: number; y?: 
 export type PositionedMark = Mark & { x: number; y: number };
 
 export type ZoomRange = {
+  id?: string;
   start: number;
   end: number;
   zoom: number;                       // 1 = no zoom, 2 = twice as close
@@ -29,11 +30,16 @@ export const ZOOM = {
   clusterWidth: 0.5,    // a camera "stop" may cover this share of the zoomed view...
   clusterHeight: 0.7,   // ...before the camera pans to the next group of actions
   instantWindowMs: 100,
-  panLeadMs: 500,       // start panning to the next group as the cursor sets off (see CURSOR.anticipateMs)
+  panLeadMs: 650,       // start panning to the next group as the cursor sets off (see CURSOR.anticipateMs)
 };
-export const CURSOR = { anticipateMs: 500, pressLeadMs: 130, pressHoldMs: 120, pressScale: 0.8 };
+// pressScale: pointer size while the button is down. holdMs: how long the button stays down per press.
+// doubleGapMs: time between the two presses of a double-click.
+// anticipateMs: the pointer sets off for an action this early, so it has landed and stopped before the
+// button goes down, like a hand would.
+export const CURSOR = { anticipateMs: 650, pressScale: 0.82, holdMs: 100, doubleGapMs: 90 };
 
 const ANCHOR_KINDS: ReadonlySet<MarkKind> = new Set(["click", "double-click", "right-click", "type"]);
+export const CLICK_KINDS: ReadonlySet<MarkKind | undefined> = new Set(["click", "double-click", "right-click", undefined]);
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
 export function positioned(marks: Mark[]): PositionedMark[] {
@@ -57,18 +63,24 @@ export function planZooms(marks: Mark[], durationMs: number, zoom = ZOOM.level):
   }
   return merged
     .filter(([s, e]) => e - s >= ZOOM.minMs)
-    .map(([start, end]) => ({ start: Math.round(start), end: Math.round(end), zoom, mode: "auto", snap: ZOOM.snap, instant: false, disabled: false }));
+    .map(([start, end]) => ({
+      id: Math.random().toString(36).slice(2, 10),
+      start: Math.round(start), end: Math.round(end), zoom, mode: "auto", snap: ZOOM.snap, instant: false, disabled: false,
+    }));
 }
 
 export function findZoom(zooms: ZoomRange[], t: number): ZoomRange | null {
   return zooms.find(z => !z.disabled && z.zoom > 1 && t >= z.start && t <= z.end) ?? null;
 }
 
-type Cluster = { t0: number; minX: number; maxX: number; minY: number; maxY: number };
+// lead: how long before t0 the camera starts panning to this group (when the pointer sets off for it).
+type Cluster = { t0: number; lead: number; minX: number; maxX: number; minY: number; maxY: number };
+export type SetOff = (m: PositionedMark) => number | undefined;
 
 /** Group a zoom's actions into stops that each fit inside the zoomed view. */
-function clustersFor(zoom: ZoomRange, marks: PositionedMark[], width: number, height: number): Cluster[] {
-  const inside = marks.filter(m => m.t >= zoom.start && m.t <= zoom.end);
+function clustersFor(zoom: ZoomRange, marks: PositionedMark[], width: number, height: number, setOff?: SetOff): Cluster[] {
+  // Only clicks and typing steer the camera; moves and scrolls just move the pointer.
+  const inside = marks.filter(m => m.t >= zoom.start && m.t <= zoom.end && ANCHOR_KINDS.has(m.kind ?? "click"));
   // A zoom with no actions inside (edited by hand) aims at the last known position before it.
   const points = inside.length ? inside : marks.filter(m => m.t <= zoom.start).slice(-1);
   const maxW = (width / zoom.zoom) * ZOOM.clusterWidth;
@@ -80,20 +92,32 @@ function clustersFor(zoom: ZoomRange, marks: PositionedMark[], width: number, he
       c.minX = Math.min(c.minX, m.x); c.maxX = Math.max(c.maxX, m.x);
       c.minY = Math.min(c.minY, m.y); c.maxY = Math.max(c.maxY, m.y);
     } else {
-      clusters.push({ t0: m.t, minX: m.x, maxX: m.x, minY: m.y, maxY: m.y });
+      const off = setOff?.(m);
+      const lead = off === undefined ? ZOOM.panLeadMs : clamp(m.t - off, 0, 2500);
+      clusters.push({ t0: m.t, lead, minX: m.x, maxX: m.x, minY: m.y, maxY: m.y });
     }
   }
   return clusters;
 }
 
-/** Camera target: zoom factor plus pan, where pan 0..1 places the view between the left/top and right/bottom edges. */
-export type CameraTarget = { scale: number; panX: number; panY: number };
+/** What the camera looks at during a zoom: the zoom range and a point in video pixels. */
+export type CameraFocus = { zoom: ZoomRange; x: number; y: number };
+
+/**
+ * Pan (0..1) for a point at `c` (0..1 of the frame): 0 puts the view against the left/top edge, 1 the right/bottom.
+ * [r, 1-r] is remapped to [0, 1], so points near an edge put the view flush against it instead of past it.
+ * At r = 1/(2·zoom) the point sits dead centre; larger r locks to edges sooner. Up to 1/zoom it stays in view.
+ */
+export function panFromPoint(c: number, zoom: number, snap: number): number {
+  const r = clamp(snap, 0, Math.min(0.45, 1 / zoom));
+  return clamp((c - r) / (1 - 2 * r), 0, 1);
+}
 
 export class CameraPlanner {
   private clusterCache = new Map<ZoomRange, Cluster[]>();
   private marks: PositionedMark[];
 
-  constructor(private zooms: ZoomRange[], marks: Mark[], private width: number, private height: number) {
+  constructor(private zooms: ZoomRange[], marks: Mark[], private width: number, private height: number, private setOff?: SetOff) {
     this.marks = positioned(marks);
   }
 
@@ -102,23 +126,19 @@ export class CameraPlanner {
   }
 
   /** Null outside a zoom: the camera returns to 1× and keeps its last pan. */
-  targetAt(t: number): CameraTarget | null {
+  focusAt(t: number): CameraFocus | null {
     const zoom = this.zoomAt(t);
     if (!zoom) return null;
-    let point: { x: number; y: number };
     if (zoom.mode === "manual") {
-      point = { x: (zoom.target?.x ?? 0.5) * this.width, y: (zoom.target?.y ?? 0.5) * this.height };
-    } else {
-      let clusters = this.clusterCache.get(zoom);
-      if (!clusters) this.clusterCache.set(zoom, (clusters = clustersFor(zoom, this.marks, this.width, this.height)));
-      const c = [...clusters].reverse().find(c => c.t0 - ZOOM.panLeadMs <= t) ?? clusters[0];
-      point = c ? { x: (c.minX + c.maxX) / 2, y: (c.minY + c.maxY) / 2 } : { x: this.width / 2, y: this.height / 2 };
+      return { zoom, x: (zoom.target?.x ?? 0.5) * this.width, y: (zoom.target?.y ?? 0.5) * this.height };
     }
-    // Remap [r, 1-r] to [0, 1]: points near an edge put the view flush against it instead of past it.
-    // At r = 1/(2·zoom) the point sits dead centre; larger r locks to edges sooner. Up to 1/zoom it stays in view.
-    const r = clamp(zoom.snap, 0, Math.min(0.45, 1 / zoom.zoom));
-    const toPan = (c: number) => clamp((c - r) / (1 - 2 * r), 0, 1);
-    return { scale: zoom.zoom, panX: toPan(point.x / this.width), panY: toPan(point.y / this.height) };
+    let clusters = this.clusterCache.get(zoom);
+    if (!clusters) this.clusterCache.set(zoom, (clusters = clustersFor(zoom, this.marks, this.width, this.height, this.setOff)));
+    let c = clusters[0];
+    for (let i = clusters.length - 1; i >= 0; i--) {
+      if (clusters[i].t0 - clusters[i].lead <= t) { c = clusters[i]; break; }
+    }
+    return c ? { zoom, x: (c.minX + c.maxX) / 2, y: (c.minY + c.maxY) / 2 } : { zoom, x: this.width / 2, y: this.height / 2 };
   }
 
   /** True near the edges of a zoom marked instant, so the springs cut instead of easing. */
@@ -133,15 +153,33 @@ export function cursorTargetAt(marks: PositionedMark[], t: number): { x: number;
   if (!marks.length) return null;
   const next = marks.find(m => m.t >= t);
   if (next && next.t - t <= CURSOR.anticipateMs) return next;
-  const prev = [...marks].reverse().find(m => m.t <= t);
-  return prev ?? marks[0];
+  for (let i = marks.length - 1; i >= 0; i--) {
+    if (marks[i].t <= t) return marks[i];
+  }
+  return marks[0];
 }
 
 /** Cursor scale: briefly smaller around a click, like a button press. */
+/** When the mouse button is down for an action, as [down, up] ms. Like a real mouse: a click registers
+ *  as the button comes back up, so the press ends at the mark; a right-click opens its menu as the button
+ *  goes down, so the press starts there; a double-click is two quick presses, the second ending at the mark. */
+export function pressStrokes(m: Mark): [number, number][] {
+  if (!CLICK_KINDS.has(m.kind)) return [];
+  const { holdMs, doubleGapMs } = CURSOR;
+  if (m.kind === "right-click") return [[m.t - 10, m.t + holdMs - 10]];
+  const last: [number, number] = [m.t - holdMs + 10, m.t + 10];
+  if (m.kind !== "double-click") return [last];
+  const firstUp = last[0] - doubleGapMs;
+  return [[firstUp - holdMs, firstUp], last];
+}
+
+export function isPressedAt(marks: PositionedMark[], t: number): boolean {
+  return marks.some(m => pressStrokes(m).some(([down, up]) => t >= down && t <= up));
+}
+
+/** Pointer scale for a press: CURSOR.pressScale while the button is down, else 1. */
 export function pressTargetAt(marks: PositionedMark[], t: number): number {
-  const pressed = marks.some(m => m.kind !== "move" && m.kind !== "scroll" && m.kind !== "type" &&
-    t >= m.t - CURSOR.pressLeadMs && t <= m.t + CURSOR.pressHoldMs);
-  return pressed ? CURSOR.pressScale : 1;
+  return isPressedAt(marks, t) ? CURSOR.pressScale : 1;
 }
 
 /** Check a zooms.json someone may have edited by hand. */
