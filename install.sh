@@ -11,9 +11,11 @@ PACKAGE="https://github.com/davidekete/claude-screen-recorder/releases/latest/do
 
 bold() { printf '\033[1m%s\033[0m\n' "$1"; }
 die() { printf '\033[31m✗\033[0m %s\n' "$1" >&2; exit 1; }
+# Whether there's a terminal to ask on: /dev/tty can exist yet fail to open (no controlling terminal, e.g. in CI).
+has_tty() { (exec < /dev/tty) 2>/dev/null; }
 ask() { # ask "question" → 0 for yes (default yes; yes when there's no terminal to ask on)
   local answer=""
-  if [ -r /dev/tty ]; then read -r -p "  ? $1 [Y/n] " answer < /dev/tty || true; fi
+  if has_tty; then read -r -p "  ? $1 [Y/n] " answer < /dev/tty || true; fi
   case "$answer" in [nN]*) return 1 ;; *) return 0 ;; esac
 }
 
@@ -45,4 +47,4 @@ else
 fi
 
 echo
-if [ -r /dev/tty ]; then "$BIN" setup "$@" < /dev/tty; else "$BIN" setup "$@"; fi
+if has_tty; then "$BIN" setup "$@" < /dev/tty; else "$BIN" setup "$@" < /dev/null; fi
