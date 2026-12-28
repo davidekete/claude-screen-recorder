@@ -8,64 +8,31 @@ Polished screen recordings, made by Claude. An MCP server for macOS that lets Cl
 
 Recording runs on your Mac at up to 60 fps with Apple's ScreenCaptureKit. Nothing is uploaded: only the finished file goes to Claude, and the editor listens on `127.0.0.1` only.
 
-## Requirements
-
-- macOS 15 or later on Apple silicon (the recorder helper is built for arm64)
-- Node.js 20 or later
-- ffmpeg: `brew install ffmpeg`
-- Claude Desktop, Claude Code, or another MCP client
-
 ## Install
 
-Install the latest release from GitHub:
+Paste this in Terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/davidekete/claude-screen-recorder/main/install.sh | bash
+```
+
+It installs everything and sets it up, asking before each change:
+
+1. Installs Node.js and ffmpeg with Homebrew, if they're missing.
+2. Installs claude-screen-recorder.
+3. Adds it to Claude Desktop and Claude Code.
+4. Asks macOS for Screen Recording permission, and opens the right page in System Settings if it's needed.
+
+Then restart Claude Desktop (⌘Q and open it again). That's it.
+
+Needs macOS 15 or later on Apple silicon. Prefer npm? This does the same:
 
 ```sh
 npm install -g https://github.com/davidekete/claude-screen-recorder/releases/latest/download/claude-screen-recorder.tgz
+claude-screen-recorder setup
 ```
 
-The package includes the built recorder helper (`SCKRecorder.app`). To build from source instead, see [Development](docs/development.md).
-
-Then find the paths you'll need for the config:
-
-```sh
-which node                                         # e.g. /opt/homebrew/bin/node
-which ffmpeg                                       # e.g. /opt/homebrew/bin/ffmpeg
-echo "$(npm root -g)/claude-screen-recorder/dist/index.js"
-```
-
-### Claude Desktop
-
-Open **Settings → Developer → Edit Config** and add the server to `claude_desktop_config.json`, using your own paths:
-
-```json
-{
-  "mcpServers": {
-    "screen-recorder": {
-      "command": "/opt/homebrew/bin/node",
-      "args": ["/opt/homebrew/lib/node_modules/claude-screen-recorder/dist/index.js"],
-      "env": {
-        "FFMPEG_PATH": "/opt/homebrew/bin/ffmpeg",
-        "RECORDINGS_DIR": "/Users/YOU/Movies/claude-recordings"
-      }
-    }
-  }
-}
-```
-
-Use full paths: Claude Desktop starts servers without your shell's `PATH`. Restart Claude afterwards.
-
-### Claude Code
-
-```sh
-claude mcp add screen-recorder \
-  -e FFMPEG_PATH=/opt/homebrew/bin/ffmpeg \
-  -e RECORDINGS_DIR="$HOME/Movies/claude-recordings" \
-  -- "$(which node)" "$(npm root -g)/claude-screen-recorder/dist/index.js"
-```
-
-### Screen Recording permission
-
-The first recording makes macOS ask for **Screen Recording** permission for **SCK Recorder**. Allow it in **System Settings → Privacy & Security → Screen & System Audio Recording**. If recording fails, ask Claude to run `check_permission`: it reports what's missing and what to do.
+Something not working? `claude-screen-recorder doctor` checks the install and says what to fix. `claude-screen-recorder uninstall` removes it from Claude. For other MCP clients or setting it up by hand, see [Install](docs/install.md).
 
 ## Use it
 
@@ -91,6 +58,7 @@ claude-screen-recorder-render ~/Movies/claude-recordings/demo.mp4 --trim-idle --
 
 ## Docs
 
+- [Install](docs/install.md): what setup does, manual setup, updating, uninstalling and troubleshooting
 - [Recording](docs/recording.md): the MCP tools, marks, exact timing in browsers, and the ScreenCaptureKit helper
 - [The editor](docs/editor.md): timeline, zooms, text, background, pointer, camera, shortcuts
 - [Rendering and the edit file](docs/rendering.md): the render CLI and every field of `<name>.edit.json`

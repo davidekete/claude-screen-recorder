@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+- **One-line install**: `curl -fsSL https://raw.githubusercontent.com/davidekete/claude-screen-recorder/main/install.sh | bash` installs Node and ffmpeg if needed, installs the package, and sets it up.
+- **`claude-screen-recorder setup`** adds the server to Claude Desktop and Claude Code with full paths (backing up your config), creates the recordings folder, installs ffmpeg with Homebrew if it's missing, and checks Screen Recording permission, opening System Settings if needed.
+- **`claude-screen-recorder doctor`** checks an install and says what to fix; **`uninstall`** removes it from both Claude apps.
+- New [install guide](docs/install.md) with manual setup, updating and troubleshooting.
+
 ## 0.2.0
 
 - **Zooms arrive before the click.** Each zoom, and each pan to a new group of actions, starts early enough to settle before the button goes down, whatever the animation style. Idle trimming keeps that run-up.
