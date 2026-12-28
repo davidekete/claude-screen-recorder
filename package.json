@@ -1,29 +1,39 @@
 {
-  "name": "claude-screen-recorder",
-  "version": "0.2.2",
-  "description": "MCP server that lets Claude record a window on macOS, then renders it Screen Studio-style: auto-zooms, a drawn pointer, cuts, text and a background",
+  "name": "screen-recorder-mcp",
+  "version": "0.3.0",
+  "description": "Screen recorder MCP server for macOS: lets any AI agent record a window while it works, then turns the take into a polished demo video with auto-zooms, a drawn pointer, cuts, text and a background",
+  "mcpName": "io.github.davidekete/screen-recorder-mcp",
   "keywords": [
     "mcp",
+    "mcp-server",
     "model-context-protocol",
+    "ai-agent",
     "claude",
+    "cursor",
+    "codex",
+    "screen-recorder",
     "screen-recording",
     "screencapturekit",
     "macos",
     "video-editor",
+    "demo-video",
     "screen-studio"
   ],
-  "homepage": "https://github.com/davidekete/claude-screen-recorder#readme",
+  "homepage": "https://github.com/davidekete/screen-recorder-mcp#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/davidekete/claude-screen-recorder.git"
+    "url": "git+https://github.com/davidekete/screen-recorder-mcp.git"
   },
   "bugs": {
-    "url": "https://github.com/davidekete/claude-screen-recorder/issues"
+    "url": "https://github.com/davidekete/screen-recorder-mcp/issues"
   },
   "license": "MIT",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
+    "screen-recorder-mcp": "dist/index.js",
+    "screen-recorder-mcp-render": "dist/render-cli.js",
+    "screen-recorder-mcp-editor": "dist/editor-cli.js",
     "claude-screen-recorder": "dist/index.js",
     "claude-screen-recorder-render": "dist/render-cli.js",
     "claude-screen-recorder-editor": "dist/editor-cli.js"

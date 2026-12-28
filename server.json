@@ -1,0 +1,34 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.davidekete/screen-recorder-mcp",
+  "title": "Screen Recorder",
+  "description": "Record a macOS window while your agent works, then render a polished demo video with auto-zooms",
+  "websiteUrl": "https://github.com/davidekete/screen-recorder-mcp#readme",
+  "repository": {
+    "url": "https://github.com/davidekete/screen-recorder-mcp",
+    "source": "github"
+  },
+  "version": "0.3.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "screen-recorder-mcp",
+      "version": "0.3.0",
+      "transport": { "type": "stdio" },
+      "environmentVariables": [
+        {
+          "name": "FFMPEG_PATH",
+          "description": "Full path to ffmpeg (default: /opt/homebrew/bin/ffmpeg)",
+          "format": "filepath",
+          "isRequired": false
+        },
+        {
+          "name": "RECORDINGS_DIR",
+          "description": "Where recordings and edits go (default: ~/Movies/screen-recordings)",
+          "format": "filepath",
+          "isRequired": false
+        }
+      ]
+    }
+  ]
+}

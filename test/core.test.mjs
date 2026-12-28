@@ -652,3 +652,106 @@ test("rendering on worker threads gives exactly the same frames as one thread", 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// ---- Setup for every MCP client, and what the server tells agents
+
+import { mkdir } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const SERVER_JS = path.resolve("dist/index.js");
+
+test("setup adds the server to every client it finds, keeps their other servers, and uninstall removes only its own", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "srm-home-"));
+  try {
+    const at = (...p) => path.join(home, ...p);
+    const vscode = at("Library", "Application Support", "Code", "User", "mcp.json");
+    const desktop = at("Library", "Application Support", "Claude", "claude_desktop_config.json");
+    const codex = at(".codex", "config.toml");
+    await mkdir(path.dirname(vscode), { recursive: true });
+    await mkdir(path.dirname(desktop), { recursive: true });
+    await mkdir(at(".cursor"), { recursive: true });
+    await mkdir(at(".codeium", "windsurf"), { recursive: true });
+    await mkdir(at(".gemini"), { recursive: true });
+    await mkdir(at(".codex"), { recursive: true });
+    await writeFile(vscode, JSON.stringify({ servers: { other: { type: "stdio", command: "x" } }, inputs: [] }));
+    await writeFile(desktop, JSON.stringify({ mcpServers: { other: { command: "y" } }, preferences: { a: 1 } }));
+    await writeFile(codex, 'model = "m"\n\n[mcp_servers.other]\ncommand = "z"\n');
+    const env = { HOME: home, PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, NO_COLOR: "1" };
+    delete env.CLAUDE_DESKTOP_CONFIG;
+    const cli = (...args) => spawnSync(process.execPath, [SERVER_JS, ...args], { env, encoding: "utf8", input: "" });
+
+    const r = cli("setup", "--yes", "--no-permission", "--no-claude-code", "--recordings", at("rec"));
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const json = async f => JSON.parse(await readFile(f, "utf8"));
+    for (const [file, key] of [[desktop, "mcpServers"], [at(".cursor", "mcp.json"), "mcpServers"], [vscode, "servers"],
+      [at(".codeium", "windsurf", "mcp_config.json"), "mcpServers"], [at(".gemini", "settings.json"), "mcpServers"]]) {
+      const entry = (await json(file))[key]["screen-recorder"];
+      assert.equal(entry.args[0], SERVER_JS, file);
+      assert.equal(entry.env.RECORDINGS_DIR, at("rec"), file);
+    }
+    assert.equal((await json(vscode)).servers["screen-recorder"].type, "stdio");
+    assert.ok((await json(vscode)).servers.other, "VS Code's other server is kept");
+    assert.deepEqual((await json(desktop)).preferences, { a: 1 }, "Claude Desktop's other settings are kept");
+    const toml = await readFile(codex, "utf8");
+    assert.match(toml, /\[mcp_servers\.screen-recorder\]\ncommand = ".+"\nargs = \[".+index\.js"\]/);
+    assert.match(toml, /\[mcp_servers\.screen-recorder\.env\]\nFFMPEG_PATH = /);
+    assert.match(toml, /\[mcp_servers\.other\]\ncommand = "z"/, "Codex's other server is kept");
+
+    assert.equal(cli("setup", "--yes", "--no-permission", "--no-claude-code", "--recordings", at("rec")).status, 0);
+    assert.equal(await readFile(codex, "utf8"), toml, "running setup again changes nothing");
+
+    assert.equal(cli("uninstall").status, 0);
+    assert.equal((await json(vscode)).servers["screen-recorder"], undefined);
+    assert.ok((await json(vscode)).servers.other);
+    assert.equal((await json(desktop)).mcpServers["screen-recorder"], undefined);
+    const after = await readFile(codex, "utf8");
+    assert.doesNotMatch(after, /screen-recorder/);
+    assert.match(after, /model = "m"/);
+    assert.match(after, /\[mcp_servers\.other\]/);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("setup --only picks apps, and unknown apps are refused", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "srm-home-"));
+  try {
+    await mkdir(path.join(home, ".cursor"), { recursive: true });
+    await mkdir(path.join(home, ".gemini"), { recursive: true });
+    const env = { HOME: home, PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, NO_COLOR: "1" };
+    const cli = (...args) => spawnSync(process.execPath, [SERVER_JS, ...args], { env, encoding: "utf8", input: "" });
+    assert.equal(cli("setup", "--yes", "--no-permission", "--only", "cursor", "--recordings", path.join(home, "rec")).status, 0);
+    assert.ok(existsSync(path.join(home, ".cursor", "mcp.json")));
+    assert.ok(!existsSync(path.join(home, ".gemini", "settings.json")), "gemini was left out");
+    const bad = cli("setup", "--only", "notepad");
+    assert.equal(bad.status, 1);
+    assert.match(bad.stdout, /Unknown app: notepad/);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("the server tells agents when and how to use it, and offers a record_demo prompt", async () => {
+  const client = new Client({ name: "test", version: "1" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [SERVER_JS], env: { ...process.env, RECORDINGS_DIR: os.tmpdir() } }));
+  try {
+    const instructions = client.getInstructions();
+    assert.match(instructions, /screen recording/);
+    for (const tool of ["list_windows", "start_recording", "mark", "stop_recording", "open_editor", "render_edit"]) {
+      assert.ok(instructions.includes(tool), tool);
+    }
+    const { prompts } = await client.listPrompts();
+    assert.deepEqual(prompts.map(p => p.name), ["record_demo"]);
+    const prompt = await client.getPrompt({ name: "record_demo", arguments: { task: "search example.com", app: "Safari", finish: "render" } });
+    const text = prompt.messages[0].content.text;
+    assert.match(text, /search example\.com/);
+    assert.match(text, /app "Safari"/);
+    assert.match(text, /render_edit/);
+    const { tools } = await client.listTools();
+    assert.ok(tools.every(t => !/claude/i.test(JSON.stringify(t))), "no tool assumes a particular agent");
+  } finally {
+    await client.close();
+  }
+});

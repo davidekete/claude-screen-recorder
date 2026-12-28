@@ -3,7 +3,7 @@
 ## The render CLI
 
 ```sh
-claude-screen-recorder-render <recording.mp4> [options]
+screen-recorder-mcp-render <recording.mp4> [options]
 ```
 
 With no edit yet, it plans one from the marks, saves it as `<name>.edit.json`, then renders `<name>.edited.mp4`.

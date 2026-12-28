@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Screen recorder MCP server for macOS.
-// Records a window (or the whole main screen) with ffmpeg's avfoundation input,
-// so Claude can start a recording, drive a browser, stop it, and pull the MP4.
+// screen-recorder-mcp: a screen recorder MCP server for macOS, for any agent.
+// Records a window (or the whole main screen) while the agent works, saves what it did as marks,
+// then edits and renders the take into a polished video.
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
+import { defaultRecordingsDir } from "./defaults.js";
 import { getJob, loadSession, pathsFor, startRender } from "./edit.js";
 import { startEditor, closeAllEditors } from "./editor-server.js";
 import { children, probeVideo } from "./render.js";
@@ -27,9 +28,9 @@ if (process.argv[2]) {
 
 const run = promisify(execFile);
 
-// Claude desktop starts MCP servers with a minimal PATH, so use absolute paths.
+// Desktop MCP clients start servers with a minimal PATH, so use absolute paths.
 const FFMPEG = process.env.FFMPEG_PATH ?? "/opt/homebrew/bin/ffmpeg";
-const OUT_DIR = process.env.RECORDINGS_DIR ?? path.join(os.homedir(), "Movies", "claude-recordings");
+const OUT_DIR = process.env.RECORDINGS_DIR ?? defaultRecordingsDir();
 // ScreenCaptureKit helper, built with `npm run build:helper`. Tried first; ffmpeg and screencapture are fallbacks.
 const SCK = process.env.SCK_RECORDER_PATH ?? path.join(path.dirname(fileURLToPath(import.meta.url)), "sck-recorder");
 // The same helper wrapped as an app. Launched with `open`, macOS treats it as its own app for Screen Recording,
@@ -107,7 +108,7 @@ async function screenDevice(): Promise<{ dev: string | null; log: string }> {
   return { dev: m ? m[1] : null, log: stderr };
 }
 
-// Claude Desktop starts this server with cwd "/", so relative paths mean the recordings folder, and ~ means home.
+// Desktop clients start this server with cwd "/", so relative paths mean the recordings folder, and ~ means home.
 function recordingPath(p: string): string {
   const expanded = p === "~" || p.startsWith("~/") ? path.join(os.homedir(), p.slice(1)) : p;
   return path.resolve(OUT_DIR, expanded);
@@ -153,12 +154,59 @@ const even = (n: number) => Math.max(2, Math.floor(n / 2) * 2);
 const text = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
 
 const VERSION: string = JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8")).version;
-const server = new McpServer({ name: "screen-recorder", version: VERSION });
+// Sent to the agent when it connects, so it knows when to use these tools and how they fit together.
+const INSTRUCTIONS = `Records a window on this Mac while you work, then turns the take into a polished video: smooth zooms on each action, \
+a drawn pointer that moves like a hand, cuts, speed-ups, text and a background. Use it when the user asks for a screen recording, \
+a demo or tutorial video, a walkthrough, or to show how something is done.
+
+How to record:
+1. list_windows to find the window to record (for example app "Google Chrome"). If recording fails, run check_permission.
+2. start_recording with app (and title to pick one window). Set capture_cursor to false when you act through browser or \
+automation tools: they don't move the real pointer, so the video gets a drawn pointer from your marks instead.
+3. For every action, call mark right before it (or right after, with at_epoch_ms) with its kind (click, type, scroll, move) \
+and the x, y where it happens. Marks place the zooms and the drawn pointer: an action without a mark gets neither. \
+Leave a moment between steps so viewers can follow.
+4. stop_recording when the task is done.
+5. open_editor so the user can review and adjust the video, or render_edit (then poll render_status) to make the finished \
+<name>.edited.mp4 directly. trim_idle cuts the waiting.
+
+Files are saved in the recordings folder (${OUT_DIR}). The record_demo prompt walks through all of this for one task.`;
+
+const server = new McpServer({ name: "screen-recorder", title: "Screen Recorder", version: VERSION }, { instructions: INSTRUCTIONS });
+
+server.registerPrompt("record_demo", {
+  title: "Record a demo video",
+  description: "Record yourself doing a task on this Mac and turn it into a polished demo video",
+  argsSchema: {
+    task: z.string().describe("What to do on camera, e.g. 'sign up for the newsletter on example.com'"),
+    app: z.string().optional().describe("The app to record, e.g. 'Google Chrome' (default: the app you'll use)"),
+    finish: z.enum(["editor", "render"]).optional().describe("Open the editor at the end (default), or render the video directly"),
+  },
+}, ({ task, app, finish }) => ({
+  messages: [{
+    role: "user" as const,
+    content: {
+      type: "text" as const,
+      text: [
+        `Record a demo video of this task: ${task}`,
+        "",
+        "Use the screen-recorder tools:",
+        `1. list_windows${app ? ` with app "${app}"` : ""} to find the window, then start_recording on it. Set capture_cursor to false if you'll act through browser or automation tools.`,
+        "2. Do the task one step at a time. Right before each click, keystroke or scroll, call mark with its kind and the x, y where it happens, so the video zooms there and draws the pointer.",
+        "3. Leave a short pause between steps, then stop_recording when the task is done.",
+        finish === "render"
+          ? "4. render_edit with trim_idle true, poll render_status until it's done, and give me the path of the finished video."
+          : "4. open_editor so I can review and adjust the video, and give me its URL.",
+      ].join("\n"),
+    },
+  }],
+}));
 
 server.registerTool("list_windows", {
   title: "List windows",
-  description: "List visible windows with their app, title and bounds (in points), plus the main screen's size and Retina scale.",
-  inputSchema: { app: z.string().optional().describe("Only windows whose app name contains this text, e.g. 'Claude' or 'Chrome'") },
+  description: "List visible windows with their app, title and bounds (in points), plus the main screen's size and Retina scale. " +
+    "Call it first when recording, to find the window to pass to start_recording.",
+  inputSchema: { app: z.string().optional().describe("Only windows whose app name contains this text, e.g. 'Chrome' or 'Safari'") },
 }, async ({ app }) => {
   const s = await readScreen();
   const windows = app ? s.windows.filter(w => w.app.toLowerCase().includes(app.toLowerCase())) : s.windows;
@@ -221,10 +269,10 @@ server.registerTool("check_permission", {
       ? "Screen Recording looks allowed."
       : sck && hasSckApp()
       ? "SCK Recorder isn't allowed to record. In System Settings > Privacy & Security > Screen & System Audio Recording, turn on " +
-        "\"SCK Recorder\" (after a rebuild, remove the old entry with − and allow it again), then try again. No need to restart Claude."
+        "\"SCK Recorder\" (after a rebuild, remove the old entry with − and allow it again), then try again. No need to restart your AI app."
       : "Not allowed yet. In System Settings > Privacy & Security > Screen & System Audio Recording, turn on the app named in " +
         "macOS's prompt. If no prompt appeared, add the node and ffmpeg paths above with + (Cmd+Shift+G to paste a path). " +
-        "Then quit and reopen Claude.",
+        "Then quit and reopen the app that runs this server.",
   });
 });
 
@@ -326,13 +374,14 @@ async function normalizeToMp4(raw: string, mp4: string, fps: number): Promise<vo
 server.registerTool("start_recording", {
   title: "Start recording",
   description:
-    "Start recording the main screen, cropped to one window or a region. Returns a recording id. " +
+    "Start recording a window or region of the screen. Use it when the user wants a screen recording, demo, tutorial or " +
+    "walkthrough of something you do on their Mac. Returns a recording id. Then call mark for every action, and stop_recording at the end. " +
     "Region capture: anything on top of the window is recorded too, so keep the window in front. " +
     "The real mouse pointer and real clicks are recorded; clicks sent by browser tools are not, so call mark before each action. " +
     "Records with the ScreenCaptureKit helper when it's built: with app, it records that window's own pixels, so windows on top " +
     "don't show and it may sit on another Space. Falls back to ffmpeg, then macOS's screencapture. If recording fails, run check_permission.",
   inputSchema: {
-    app: z.string().optional().describe("Record the largest window of this app, e.g. 'Claude' or 'Google Chrome'"),
+    app: z.string().optional().describe("Record the largest window of this app, e.g. 'Google Chrome' or 'Safari'"),
     title: z.string().optional().describe("Narrow to a window whose title contains this text"),
     region: z.object({ x: z.number(), y: z.number(), w: z.number(), h: z.number() }).optional()
       .describe("Explicit region in points, top-left origin. Overrides app/title."),
@@ -341,7 +390,7 @@ server.registerTool("start_recording", {
     page_origin: z.object({ x: z.number(), y: z.number() }).optional()
       .describe("Where the web page's top-left corner sits inside the recorded region, in points. Lets mark take page coordinates (space: 'page')."),
     capture_cursor: z.boolean().default(true)
-      .describe("Record the real mouse pointer. Turn off when Claude drives the browser: render_edit draws a cursor from the marks."),
+      .describe("Record the real mouse pointer. Turn off when you act through browser or automation tools: they don't move the real pointer, and render_edit draws one from the marks."),
   },
 }, async ({ app, title, region, fps, name, page_origin, capture_cursor }) => {
   const stem = sanitizeStem(name);
@@ -434,7 +483,7 @@ async function startRecording(target: string, { app, title, region, fps, page_or
       if (outcome === "permission") {
         throw new Error(
           "SCK Recorder isn't allowed to record yet. macOS should have shown a prompt for \"SCK Recorder\": allow it in " +
-          "System Settings > Privacy & Security > Screen & System Audio Recording, then try again (no need to restart Claude).\n\n" +
+          "System Settings > Privacy & Security > Screen & System Audio Recording, then try again (no need to restart your AI app).\n\n" +
           appLog.slice(-800));
       }
       // Anything else (e.g. a helper built for another Mac, or a window that sends no frames): fall through to ffmpeg.
@@ -603,7 +652,7 @@ async function startRecording(target: string, { app, title, region, fps, page_or
 server.registerTool("mark", {
   title: "Mark a moment",
   description:
-    "Note what is about to happen, with its time in the recording (seconds). Call it right before each action, " +
+    "Note what is about to happen, with its time in the recording (seconds). Call it for every action during a recording, right before it, " +
     "or right after with at_epoch_ms for exact timing: take Date.now() in the page's own click or input event. " +
     "Give x and y (where the action happens) so render_edit can zoom there and draw the pointer: clicks and typing create zooms, " +
     "moves and scrolls only move the pointer.",
@@ -655,7 +704,8 @@ server.registerTool("mark", {
 
 server.registerTool("stop_recording", {
   title: "Stop recording",
-  description: "Stop a recording, finish the MP4, and save its marks next to it as JSON. Returns both paths.",
+  description: "Stop a recording, finish the MP4, and save its marks next to it as JSON. Returns both paths. " +
+    "Next, open_editor lets the user review and adjust the video; render_edit makes the finished video directly.",
   inputSchema: { id: z.string() },
 }, async ({ id }) => {
   const rec = recordings.get(id);
@@ -809,7 +859,7 @@ server.registerTool("render_edit", {
 
 server.registerTool("render_status", {
   title: "Render status",
-  description: "Progress of a render_edit job.",
+  description: "Progress of a render_edit job. Poll it every few seconds until state is 'done' (then give the user the output path) or 'failed' (see error).",
   inputSchema: { job: z.string() },
 }, async ({ job: id }) => {
   const job = getJob(id);
@@ -819,7 +869,7 @@ server.registerTool("render_status", {
   return text({ ...job, percent, seconds });
 });
 
-// Never leave ffmpeg, screencapture, or editor servers running if Claude closes the server.
+// Never leave ffmpeg, screencapture, or editor servers running if the client closes the server.
 const stopAll = () => {
   for (const r of recordings.values()) {
     if (r.backend === "screencapture") r.proc.kill("SIGINT");

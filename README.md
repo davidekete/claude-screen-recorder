@@ -1,72 +1,81 @@
-# claude-screen-recorder
+# screen-recorder-mcp
 
-Polished screen recordings, made by Claude. An MCP server for macOS that lets Claude record a window while it works, then turns the raw take into a Screen Studio–style video: smooth auto-zooms on every click, a drawn pointer that moves like a real hand, cuts, speed-ups, text, and a background.
+Polished screen recordings, made by your AI agent. An MCP server for macOS that lets any agent record a window while it works, then turns the raw take into a Screen Studio–style video: smooth auto-zooms on every click, a drawn pointer that moves like a real hand, cuts, speed-ups, text, and a background.
 
-- **Record**: Claude starts a recording, does the task (in a browser or any app), and marks each action as it goes.
+Works with any MCP client: Claude Desktop, Claude Code, Cursor, VS Code (GitHub Copilot), Windsurf, Codex, Gemini CLI, Zed and more.
+
+- **Record**: your agent starts a recording, does the task (in a browser or any app), and marks each action as it goes.
 - **Edit**: a local browser editor with a live preview, timeline, zooms, text and styling. What plays in the preview is what exports.
 - **Render**: an MP4 with zooms that arrive before each click, a pointer that glides, presses and leans, and motion blur.
 
-Recording runs on your Mac at up to 60 fps with Apple's ScreenCaptureKit. Nothing is uploaded: only the finished file goes to Claude, and the editor listens on `127.0.0.1` only.
+Recording runs on your Mac at up to 60 fps with Apple's ScreenCaptureKit. Nothing is uploaded: the files stay in a folder on your Mac, and the editor listens on `127.0.0.1` only.
 
 ## Install
 
 Paste this in Terminal:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/davidekete/claude-screen-recorder/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/davidekete/screen-recorder-mcp/main/install.sh | bash
 ```
 
 It installs everything and sets it up, asking before each change:
 
 1. Installs Node.js and ffmpeg with Homebrew, if they're missing.
-2. Installs claude-screen-recorder.
-3. Adds it to Claude Desktop and Claude Code.
+2. Installs screen-recorder-mcp.
+3. Adds it to every AI app it finds: Claude Desktop, Claude Code, Cursor, VS Code, Windsurf, Gemini CLI and Codex.
 4. Asks macOS for Screen Recording permission, and opens the right page in System Settings if it's needed.
 
-Then restart Claude Desktop (⌘Q and open it again). That's it.
+Then restart your AI app. That's it. Needs macOS 15 or later on Apple silicon.
 
-Needs macOS 15 or later on Apple silicon. Prefer npm? This does the same:
+**Any other MCP client**: add it as a stdio server that runs `npx -y screen-recorder-mcp`. In the common JSON format:
 
-```sh
-npm install -g https://github.com/davidekete/claude-screen-recorder/releases/latest/download/claude-screen-recorder.tgz
-claude-screen-recorder setup
+```json
+{
+  "mcpServers": {
+    "screen-recorder": { "command": "npx", "args": ["-y", "screen-recorder-mcp"] }
+  }
+}
 ```
 
-Something not working? `claude-screen-recorder doctor` checks the install and says what to fix. `claude-screen-recorder uninstall` removes it from Claude. For other MCP clients or setting it up by hand, see [Install](docs/install.md).
+Desktop apps start servers without your shell's `PATH`, so if your app can't find `npx` or ffmpeg, run `npx -y screen-recorder-mcp setup` once: it writes full paths. [Install](docs/install.md) has the setup for each app, updating, and troubleshooting.
+
+Something not working? `screen-recorder-mcp doctor` checks the install and says what to fix. `screen-recorder-mcp uninstall` removes it from every app.
 
 ## Use it
 
-Ask Claude something like:
+Ask your agent something like:
 
 > Record the Chrome window while you sign up for the newsletter on example.com, then open the editor.
 
-Claude lists the windows, starts recording, marks each click and keystroke as it acts, stops, and opens the editor. From there you can tweak the edit and export, or ask Claude to render it (`render_edit`). Files go to `RECORDINGS_DIR` (default `~/Movies/claude-recordings`):
+The agent lists the windows, starts recording, marks each click and keystroke as it acts, stops, and opens the editor. From there you can tweak the edit and export, or ask the agent to render it. Apps that show MCP prompts also offer **record_demo**: give it a task, and it walks the agent through the whole recording.
+
+The server tells every agent how to use it when it connects, so you don't need to explain the steps. Files go to `~/Movies/screen-recordings` (or `RECORDINGS_DIR`):
 
 | File | What it is |
 | --- | --- |
 | `<name>.mp4` | The raw recording |
-| `<name>.marks.json` | Every action Claude marked: time, kind, position, pointer shape |
+| `<name>.marks.json` | Every action the agent marked: time, kind, position, pointer shape |
 | `<name>.edit.json` | The edit: clips, zooms, text, background, pointer and camera settings |
 | `<name>.edited.mp4` | The rendered video |
 
 You can also open the editor or render from a terminal:
 
 ```sh
-claude-screen-recorder-editor ~/Movies/claude-recordings/demo.mp4
-claude-screen-recorder-render ~/Movies/claude-recordings/demo.mp4 --trim-idle --height 1080
+screen-recorder-mcp-editor ~/Movies/screen-recordings/demo.mp4
+screen-recorder-mcp-render ~/Movies/screen-recordings/demo.mp4 --trim-idle --height 1080
 ```
 
 ## How it works
 
 ### Recording
 
-Claude starts a recording through the MCP server. The server launches SCK Recorder, a small ScreenCaptureKit helper, which records the window as plain video. The pointer, zooms and styling are not in this video. They're added later, so you can still change them.
+Your agent starts a recording through the MCP server. The server launches SCK Recorder, a small ScreenCaptureKit helper, which records the window as plain video. The pointer, zooms and styling are not in this video. They're added later, so you can still change them.
 
-![Claude calls start_recording on the screen-recorder MCP server, which launches SCK Recorder; it records the window to demo.mp4 as plain video](docs/images/recording-start.svg)
+![Your agent calls start_recording on the screen-recorder MCP server, which launches SCK Recorder; it records the window to demo.mp4 as plain video](docs/images/recording-start.svg)
 
-As Claude works, it tells the recorder what it just did. Each action is saved as a *mark*: what kind of action it was, where, and when. The video keeps recording the whole time.
+As the agent works, it tells the recorder what it just did. Each action is saved as a *mark*: what kind of action it was, where, and when. The video keeps recording the whole time.
 
-![While demo.mp4 records continuously, each of Claude's actions (click, type, click) becomes a mark in demo.marks.json with its time and position](docs/images/recording-marks.svg)
+![While demo.mp4 records continuously, each of the agent's actions (click, type, click) becomes a mark in demo.marks.json with its time and position](docs/images/recording-marks.svg)
 
 ### Motion
 
@@ -100,7 +109,7 @@ Each thread draws a frame in layers, from the bottom up. When the camera holds s
 
 ## Docs
 
-- [Install](docs/install.md): what setup does, manual setup, updating, uninstalling and troubleshooting
+- [Install](docs/install.md): what setup does, setup for each app, updating, uninstalling and troubleshooting
 - [Recording](docs/recording.md): the MCP tools, marks, exact timing in browsers, and the ScreenCaptureKit helper
 - [The editor](docs/editor.md): timeline, zooms, text, background, pointer, camera, shortcuts
 - [Rendering and the edit file](docs/rendering.md): the render CLI and every field of `<name>.edit.json`
@@ -110,9 +119,9 @@ Each thread draws a frame in layers, from the bottom up. When the camera holds s
 
 ## Good to know
 
-- **Claude's browser clicks don't move the real pointer.** Browser tools send events straight to the page, so the recorder can't see them. That's what `mark` is for: the renderer draws the pointer from the marks. Start with `capture_cursor: false` so your own pointer doesn't appear too.
+- **Browser automation doesn't move the real pointer.** Browser tools send events straight to the page, so the recorder can't see them. That's what `mark` is for: the renderer draws the pointer from the marks. Start with `capture_cursor: false` so your own pointer doesn't appear too.
 - **With the ScreenCaptureKit helper, a window recording shows only that window's pixels**: windows on top don't appear. Without it, recording falls back to a screen region, and anything covering the window is recorded.
-- **The browser built into the Claude app is part of Claude's window.** Record `app: "Claude"`. For Chrome, use `app: "Google Chrome"`.
+- **A browser built into an AI app is part of that app's window.** Record the app itself, such as `app: "Claude"`. For Chrome, use `app: "Google Chrome"`.
 - Rendering uses all your Mac's cores: a 1080p export with motion blur takes about 1.4 times the video's length, a full-size Retina export about 1.6 times.
 
 ## License
