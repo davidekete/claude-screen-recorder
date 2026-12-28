@@ -9,7 +9,7 @@ import { z } from "zod";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdir, writeFile, realpath, rm, mkdtemp, readFile } from "node:fs/promises";
-import { existsSync, writeFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
@@ -17,7 +17,7 @@ import path from "node:path";
 import { getJob, loadSession, pathsFor, startRender } from "./edit.js";
 import { startEditor, closeAllEditors } from "./editor-server.js";
 import { children, probeVideo } from "./render.js";
-import type { Mark, MarkKind } from "./zooms.js";
+import type { CursorShape, Mark, MarkKind } from "./zooms.js";
 
 const run = promisify(execFile);
 
@@ -141,10 +141,13 @@ const safeWriteStdin = (proc: ChildProcess, data: string) => {
   }
 };
 
+// When the helper says recording began. It is noticed up to 0.1 s later, which would make every mark that much early.
+const sckStartedAt = (log: string) => Number(log.match(/^STARTED_AT (\d+)$/m)?.[1]) || Date.now();
 const even = (n: number) => Math.max(2, Math.floor(n / 2) * 2);
 const text = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
 
-const server = new McpServer({ name: "screen-recorder", version: "0.1.0" });
+const VERSION: string = JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8")).version;
+const server = new McpServer({ name: "screen-recorder", version: VERSION });
 
 server.registerTool("list_windows", {
   title: "List windows",
@@ -193,7 +196,9 @@ server.registerTool("check_permission", {
   const perm = JSON.parse(String(stdout).trim()) as { preflight: boolean | null; requested: boolean | null };
   const s = await readScreen();
   const titlesVisible = s.windows.some(w => w.title);
-  const granted = !!sck?.ok || perm.preflight === true || titlesVisible;
+  // When the helper is built it does the recording (and a permission refusal there doesn't fall back), so its answer
+  // decides. Window titles and preflight describe this process's chain, which can be allowed while the helper isn't.
+  const granted = sck ? sck.ok : perm.preflight === true || titlesVisible;
   return text({
     granted,
     screencapturekit: sck ? (sck.ok ? sck.stdout.trim() : sck.stderr.trim().slice(0, 600)) : `helper not built at ${SCK} (npm run build:helper)`,
@@ -208,6 +213,9 @@ server.registerTool("check_permission", {
     process_chain: await processChain(),
     advice: granted
       ? "Screen Recording looks allowed."
+      : sck && hasSckApp()
+      ? "SCK Recorder isn't allowed to record. In System Settings > Privacy & Security > Screen & System Audio Recording, turn on " +
+        "\"SCK Recorder\" (after a rebuild, remove the old entry with − and allow it again), then try again. No need to restart Claude."
       : "Not allowed yet. In System Settings > Privacy & Security > Screen & System Audio Recording, turn on the app named in " +
         "macOS's prompt. If no prompt appeared, add the node and ffmpeg paths above with + (Cmd+Shift+G to paste a path). " +
         "Then quit and reopen Claude.",
@@ -401,7 +409,7 @@ async function startRecording(target: string, { app, title, region, fps, page_or
         if (openerExit !== null && openerExit !== 0) { appLog += `\nopen exited with ${openerExit}: ${openerLog.trim()}`; break; }
       }
       if (outcome === "started") {
-        const startedAt = Date.now();
+        const startedAt = sckStartedAt(appLog);
         const rec: Recording = {
           id: randomUUID().slice(0, 8), file: sckFile, proc: opener, region: sckRect, scale: s.scale,
           cropPx: sckRect ? { x: Math.round(sckRect.x * s.scale), y: Math.round(sckRect.y * s.scale) } : { x: 0, y: 0 },
@@ -439,7 +447,7 @@ async function startRecording(target: string, { app, title, region, fps, page_or
         sckProc.on("exit", c => done(c === 3 ? "permission" : "failed"));
       });
       if (result === "started") {
-        const startedAt = Date.now();
+        const startedAt = sckStartedAt(sckLog);
         const rec: Recording = {
           id: randomUUID().slice(0, 8), file: sckFile, proc: sckProc, region: sckRect, scale: s.scale,
           cropPx: sckRect ? { x: Math.round(sckRect.x * s.scale), y: Math.round(sckRect.y * s.scale) } : { x: 0, y: 0 },
@@ -589,7 +597,8 @@ async function startRecording(target: string, { app, title, region, fps, page_or
 server.registerTool("mark", {
   title: "Mark a moment",
   description:
-    "Note what is about to happen, with its time in the recording (seconds). Call it right before each action. " +
+    "Note what is about to happen, with its time in the recording (seconds). Call it right before each action, " +
+    "or right after with at_epoch_ms for exact timing: take Date.now() in the page's own click or input event. " +
     "Give x and y (where the action happens) so render_edit can zoom there and draw the pointer: clicks and typing create zooms, " +
     "moves and scrolls only move the pointer.",
   inputSchema: {
@@ -600,18 +609,30 @@ server.registerTool("mark", {
     y: z.number().optional(),
     space: z.enum(["region", "screen", "page"]).default("region")
       .describe("What x, y are measured from: 'region' = points from the recorded area's top-left, 'screen' = screen points, " +
-        "'page' = web page pixels (needs page_origin from start_recording)"),
+        "'page' = web page pixels (needs page_origin from start_recording, or viewport_height)"),
+    viewport_height: z.number().positive().optional()
+      .describe("The page's window.innerHeight now. With space 'page', places the page at the bottom of the recorded window, " +
+        "which stays right when a browser bar opens above the page and pushes it down."),
+    at_epoch_ms: z.number().optional()
+      .describe("When the action really happened, from Date.now() in the page on this Mac. Default: now, which is 1-2 s early if the action follows."),
+    cursor: z.enum(["arrow", "hand", "text"]).optional()
+      .describe("Pointer to draw on the target, from the page's getComputedStyle(el).cursor: pointer = hand, text = text, else arrow"),
   },
-}, async ({ id, label, kind, x, y, space }) => {
+}, async ({ id, label, kind, x, y, space, viewport_height, at_epoch_ms, cursor }) => {
   const rec = recordings.get(id);
   if (!rec) throw new Error(`No active recording ${id}`);
-  const ms = Date.now() - rec.firstFrameAt;
-  const mark: Mark = { t: Math.round(ms), label, kind: kind as MarkKind };
+  const now = Date.now();
+  if (at_epoch_ms !== undefined && (at_epoch_ms < rec.firstFrameAt || at_epoch_ms > now + 1000)) {
+    throw new Error(`at_epoch_ms ${at_epoch_ms} is outside this recording (${rec.firstFrameAt} to ${now}).`);
+  }
+  const ms = (at_epoch_ms ?? now) - rec.firstFrameAt;
+  const mark: Mark = { t: Math.round(ms), label, kind: kind as MarkKind, ...(cursor ? { cursor: cursor as CursorShape } : {}) };
   if (x !== undefined && y !== undefined) {
     let pt: Point;
     if (space === "page") {
-      if (!rec.pageOrigin) throw new Error("space 'page' needs page_origin, given to start_recording.");
-      pt = { x: rec.pageOrigin.x + x, y: rec.pageOrigin.y + y };
+      const origin = viewport_height && rec.region ? { x: rec.pageOrigin?.x ?? 0, y: rec.region.h - viewport_height } : rec.pageOrigin;
+      if (!origin) throw new Error("space 'page' needs viewport_height, or page_origin given to start_recording.");
+      pt = { x: origin.x + x, y: origin.y + y };
     } else if (space === "screen") {
       pt = { x: x - rec.cropPx.x / rec.scale, y: y - rec.cropPx.y / rec.scale };
     } else {
@@ -622,6 +643,7 @@ server.registerTool("mark", {
     mark.y = Math.round(pt.y * rec.scale);
   }
   rec.marks.push(mark);
+  rec.marks.sort((a, b) => a.t - b.t);
   return text({ t: +(ms / 1000).toFixed(2), video_px: mark.x !== undefined ? { x: mark.x, y: mark.y } : null });
 });
 
@@ -757,17 +779,24 @@ server.registerTool("render_edit", {
     cursor: z.boolean().optional().describe("Draw the pointer and click rings (saved to the edit)"),
     cursor_size: z.number().min(0.5).max(4).optional().describe("Pointer size (saved to the edit)"),
     click_ring: z.boolean().optional().describe("Draw click rings (saved to the edit)"),
-    zoom_animation: z.enum(["slow", "mellow", "quick", "rapid"]).optional()
-      .describe("How zooms and pans move, like Screen Studio's zoom animation styles; default mellow (saved to the edit)"),
+    zoom_animation: z.enum(["studio", "slow", "mellow", "quick", "rapid"]).optional()
+      .describe("How zooms and pans move, like Screen Studio's zoom animation styles; new edits use studio, matched to a Screen Studio export (saved to the edit)"),
+    motion_blur: z.number().min(0).max(1).optional()
+      .describe("Share of each frame's movement to smear: 0 = off, 0.5 = like Screen Studio, the default for new edits (saved to the edit)"),
+    trim_idle: z.boolean().default(false)
+      .describe("Cut the waits between marks, only while the camera and pointer rest. Replaces the edit's clips (saved to the edit)"),
+    resolution: z.enum(["source", "1080p", "1440p", "4k"]).default("source")
+      .describe("Output height; the width follows the recording's shape"),
   },
-}, async ({ file: given, output, zoom, replan, cursor, cursor_size, click_ring, zoom_animation }) => {
+}, async ({ file: given, output, zoom, replan, cursor, cursor_size, click_ring, zoom_animation, motion_blur, trim_idle, resolution }) => {
   const file = recordingPath(given);
   const job = startRender(FFMPEG, file, {
     // A relative output goes next to the recording.
     output: output ? path.resolve(path.dirname(file), output.replace(/^~(?=\/|$)/, os.homedir())) : undefined,
-    zoom, replan,
+    zoom, replan, trimIdle: trim_idle,
+    height: { source: undefined, "1080p": 1080, "1440p": 1440, "4k": 2160 }[resolution],
     cursor: { visible: cursor, size: cursor_size, clickRings: click_ring },
-    camera: { style: zoom_animation },
+    camera: { style: zoom_animation, blur: motion_blur },
   });
   return text({ job: job.id, output: job.output });
 });

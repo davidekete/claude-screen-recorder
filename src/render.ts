@@ -7,10 +7,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { rename, unlink } from "node:fs/promises";
-import { backdropSampler, computeTrack, cursorShadow, rotatePolygon, roundRectDistance, ARROW_FILL, ARROW_OUTLINE, RING_COLOR } from "./motion.js";
+import { backdropSampler, computeTrack, cursorShadow, exposures, roundRectDistance, RING_COLOR } from "./motion.js";
+import { SHAPES, rotated, type Poly } from "./shapes.js";
 import { contentRect, rgb, type EditProject } from "./project.js";
 import { decodeRgba, textImage, textSpec } from "./textimage.js";
-import type { Mark } from "./zooms.js";
+import type { CursorShape, Mark } from "./zooms.js";
 
 export type VideoInfo = { width: number; height: number; fps: number; durationMs: number };
 
@@ -42,6 +43,7 @@ export type RenderOptions = {
   assetsDir: string;      // where text images are cached
   video?: VideoInfo;      // optional pre-probed video info to avoid probing again
   bitrate?: string;
+  height?: number;        // output height in pixels, keeping the shape; default: the recording's own size
   onProgress?: (frame: number, total: number) => void;
 };
 
@@ -54,6 +56,11 @@ export async function renderProject(o: RenderOptions): Promise<{ frames: number;
   const project: EditProject = { ...o.project, video: { width: W, height: H } };
   const ySize = W * H, cw = W / 2, ch = H / 2, cSize = cw * ch, frameSize = ySize + 2 * cSize;
 
+  const outH = o.height ? Math.round(o.height / 2) * 2 : H;
+  const outW = o.height ? Math.round((W * outH) / H / 2) * 2 : W;
+  const shutter = project.camera?.blur ?? 0;
+  // The pointer has its own blur setting, as in Screen Studio: it can smear while the camera stays sharp, or not.
+  const pointerShutter = project.cursor.blur === false ? 0 : Math.max(shutter, POINTER_SHUTTER);
   const track = computeTrack(project, o.marks, fps, o.pointScale);
   const total = track.frames.length;
   const bg = project.background;
@@ -74,6 +81,7 @@ export async function renderProject(o: RenderOptions): Promise<{ frames: number;
   const partial = o.output.replace(/(\.[^./]+)?$/, ".partial$1");
   const enc = spawn(o.ffmpeg, [
     "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", `${W}x${H}`, "-r", String(fps), "-i", "pipe:0",
+    ...(outW !== W || outH !== H ? ["-vf", `scale=${outW}:${outH}:flags=lanczos`] : []),
     "-c:v", "h264_videotoolbox", "-b:v", o.bitrate ?? "16M", "-pix_fmt", "yuv420p",
     "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
     "-movflags", "+faststart",
@@ -107,9 +115,9 @@ export async function renderProject(o: RenderOptions): Promise<{ frames: number;
     }
   }
 
-  const composite = (src: Buffer, n: number): Buffer => {
-    const st = track.frames[n];
-    const s = st.scale, L = st.left, T = st.top, step = 1 / s;
+  /** The background and the recording as the camera sees them, without pointer, rings or text. */
+  const scene = (src: Buffer, view: { scale: number; left: number; top: number }): Buffer => {
+    const s = view.scale, L = view.left, T = view.top, step = 1 / s;
     const out = Buffer.allocUnsafe(frameSize);
     const dst: Planes = { y: out.subarray(0, ySize), u: out.subarray(ySize, ySize + cSize), v: out.subarray(ySize + cSize) };
     const srcP: Planes = { y: src.subarray(0, ySize), u: src.subarray(ySize, ySize + cSize), v: src.subarray(ySize + cSize) };
@@ -139,10 +147,28 @@ export async function renderProject(o: RenderOptions): Promise<{ frames: number;
       drawContent(srcP.v, cw, ch, dst.v, cw, ch, rx / 2, ry / 2, rw / 2, rh / 2, r / 2, x0 / 2, y0 / 2, vstep);
     }
 
+    return out;
+  };
+
+  const composite = (src: Buffer, n: number): Buffer => {
+    const st = track.frames[n];
+    const { scale: s, left: L, top: T } = st;
+    const moments = exposures(track, n, shutter, W, H);
+    const pointerMoments = pointerShutter === shutter ? moments : exposures(track, n, pointerShutter, W, H);
+    const cameraMoves = moments !== null && (moments[0].scale !== s || moments[0].left !== L || moments[0].top !== T);
+    const out = moments && cameraMoves ? average(moments.map(m => () => scene(src, m)), frameSize) : scene(src, st);
+
     for (const ring of st.rings) {
       paintRing(out, W, H, (ring.x - L) * s, (ring.y - T) * s, ring.radius * s, ring.thickness * s, ring.opacity);
     }
-    if (st.cursor) paintCursor(out, W, H, (st.cursor.x - L) * s, (st.cursor.y - T) * s, st.cursor.scale * s, st.cursor.press, st.cursor.angle);
+    if (st.cursor) {
+      const c = st.cursor;
+      const draw = (x: number, y: number) => paintCursor(out, W, H, x, y, c.scale * s, c.press, c.angle, c.shape);
+      const spots = (pointerMoments ?? []).map(m => [(m.cursor!.x - m.left) * m.scale, (m.cursor!.y - m.top) * m.scale]);
+      const ends = spots.length ? Math.hypot(spots[0][0] - spots.at(-1)![0], spots[0][1] - spots.at(-1)![1]) : 0;
+      if (ends < 1) draw((c.x - L) * s, (c.y - T) * s);
+      else smear(out, W, H, spots, 26 * c.scale * s, draw);
+    }
     for (const { index, alpha } of st.overlays) blendOverlay(out, W, H, overlays[index], alpha);
     return out;
   };
@@ -201,6 +227,50 @@ const exitCode = (p: ChildProcess) =>
     p.once("close", code => res(code));
     p.once("error", () => res(-1));
   });
+
+// --- Motion blur ------------------------------------------------------------------------------------
+
+/** The average of several frames, made one at a time to keep memory flat. */
+function average(make: (() => Buffer)[], size: number): Buffer {
+  const sum = new Uint16Array(size);   // 32 frames of 255 fit easily
+  for (const f of make) {
+    const frame = f();
+    for (let i = 0; i < size; i++) sum[i] += frame[i];
+  }
+  const out = Buffer.allocUnsafe(size), n = make.length, half = n >> 1;
+  for (let i = 0; i < size; i++) out[i] = (sum[i] + half) / n;
+  return out;
+}
+
+/** Draw something at several spots and average the results, touching only the pixels around them. */
+const POINTER_SHUTTER = 0.5;
+
+function smear(frame: Buffer, W: number, H: number, spots: number[][], reach: number, draw: (x: number, y: number) => void) {
+  const xs = spots.map(p => p[0]), ys = spots.map(p => p[1]);
+  const x0 = Math.max(0, Math.floor(Math.min(...xs) - reach) & ~1), y0 = Math.max(0, Math.floor(Math.min(...ys) - reach) & ~1);
+  const x1 = Math.min(W, (Math.ceil(Math.max(...xs) + reach) + 1) & ~1), y1 = Math.min(H, (Math.ceil(Math.max(...ys) + reach) + 1) & ~1);
+  if (x1 <= x0 || y1 <= y0) return;
+  const cw = W / 2, u = W * H, v = u + cw * (H / 2);
+  const rows: [number, number][] = [];   // [start, length] of every row of the box in each plane
+  for (let y = y0; y < y1; y++) rows.push([y * W + x0, x1 - x0]);
+  for (const plane of [u, v]) for (let y = y0 / 2; y < y1 / 2; y++) rows.push([plane + y * cw + x0 / 2, (x1 - x0) / 2]);
+  const total = rows.reduce((n, r) => n + r[1], 0);
+  const base = new Uint8Array(total), sum = new Uint16Array(total);
+  let o = 0;
+  for (const [at, len] of rows) { base.set(frame.subarray(at, at + len), o); o += len; }
+  for (const [x, y] of spots) {
+    draw(Math.round(x), Math.round(y));  // whole pixels: the smear hides it, and the pointer mask is reused
+    o = 0;
+    for (const [at, len] of rows) {
+      for (let i = 0; i < len; i++) sum[o + i] += frame[at + i];
+      frame.set(base.subarray(o, o + len), at);
+      o += len;
+    }
+  }
+  const n = spots.length, half = n >> 1;
+  o = 0;
+  for (const [at, len] of rows) { for (let i = 0; i < len; i++) frame[at + i] = (sum[o + i] + half) / n; o += len; }
+}
 
 // --- Colour ---------------------------------------------------------------------------------------
 
@@ -401,39 +471,40 @@ function inside(poly: [number, number][], x: number, y: number) {
 // reaches left of or above it, like a tilted pointer).
 type Mask = { w: number; h: number; alpha: Float32Array; ox?: number; oy?: number };
 
-/** Coverage of a polygon (in points, scaled by k) offset by a sub-pixel amount, as an alpha mask. */
-function polygonMask(poly: [number, number][], k: number, fx: number, fy: number, w: number, h: number, ox = 0, oy = 0): Mask {
+type Box = [number, number, number, number];
+const boxOf = (points: Poly): Box => points.reduce<Box>(
+  (b, [x, y]) => [Math.min(b[0], x), Math.min(b[1], y), Math.max(b[2], x), Math.max(b[3], y)], [Infinity, Infinity, -Infinity, -Infinity]);
+
+/** Coverage of merged polygons (in points, scaled by k) offset by a sub-pixel amount, as an alpha mask. */
+function polygonMask(polys: Poly[], k: number, fx: number, fy: number, w: number, h: number, ox: number, oy: number): Mask {
   const alpha = new Float32Array(w * h);
-  let maxX = -Infinity, maxY = -Infinity;
-  for (const [x, y] of poly) { maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); }
+  const boxed = polys.map(poly => ({ poly, box: boxOf(poly) }));
   for (let j = 0; j < h; j++) {
-    if ((j + oy - fy) / k > maxY + 1) break;
     for (let i = 0; i < w; i++) {
-      if ((i + ox - fx) / k > maxX + 1) break;
       let n = 0;
-      for (const sy of SUB) for (const sx of SUB) if (inside(poly, (i + ox + sx - fx) / k, (j + oy + sy - fy) / k)) n++;
+      for (const sy of SUB) for (const sx of SUB) {
+        const x = (i + ox + sx - fx) / k, y = (j + oy + sy - fy) / k;
+        if (boxed.some(({ poly, box: b }) => x >= b[0] && y >= b[1] && x <= b[2] && y <= b[3] && inside(poly, x, y))) n++;
+      }
       alpha[j * w + i] = n / 9;
     }
   }
   return { w, h, alpha, ox, oy };
 }
 
-// The cursor is redrawn every frame, so its masks are cached by size and sub-pixel offset.
-const cursorMasks = new Map<string, { outline: Mask; fill: Mask }>();
+// The cursor is redrawn every frame, so its masks are cached by shape, size and sub-pixel offset.
+const cursorMasks = new Map<string, { white: boolean; mask: Mask }[]>();
 
-function cursorMask(k: number, fx: number, fy: number, angle: number) {
-  const key = `${k.toFixed(2)}:${fx}:${fy}:${angle}`;
+function cursorMask(shape: CursorShape, k: number, fx: number, fy: number, angle: number) {
+  const key = `${shape}:${k.toFixed(2)}:${fx}:${fy}:${angle}`;
   let m = cursorMasks.get(key);
   if (!m) {
     if (cursorMasks.size > 400) cursorMasks.clear();
-    const outlinePoly = rotatePolygon(ARROW_OUTLINE, angle), fillPoly = rotatePolygon(ARROW_FILL, angle);
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (const [px, py] of outlinePoly) {
-      minX = Math.min(minX, px); minY = Math.min(minY, py); maxX = Math.max(maxX, px); maxY = Math.max(maxY, py);
-    }
+    const layers = SHAPES[shape].map(l => ({ white: l.white, polys: rotated(l.polys, angle) }));
+    const [minX, minY, maxX, maxY] = boxOf(layers.flatMap(l => l.polys.flat()));
     const ox = Math.floor(minX * k) - 1, oy = Math.floor(minY * k) - 1;
     const w = Math.ceil(maxX * k) - ox + 3, h = Math.ceil(maxY * k) - oy + 3;
-    m = { outline: polygonMask(outlinePoly, k, fx, fy, w, h, ox, oy), fill: polygonMask(fillPoly, k, fx, fy, w, h, ox, oy) };
+    m = layers.map(l => ({ white: l.white, mask: polygonMask(l.polys, k, fx, fy, w, h, ox, oy) }));
     cursorMasks.set(key, m);
   }
   return m;
@@ -448,16 +519,16 @@ function paintMask(frame: Buffer, W: number, H: number, x0: number, y0: number, 
 
 /** Cursor with its tip at (x, y); `k` is output pixels per point; `press` (0..1) tucks the shadow in;
  *  `angle` leans it clockwise around the tip, in degrees. */
-function paintCursor(frame: Buffer, W: number, H: number, x: number, y: number, k: number, press = 0, angle = 0) {
+function paintCursor(frame: Buffer, W: number, H: number, x: number, y: number, k: number, press = 0, angle = 0, shape: CursorShape = "arrow") {
   const q = (v: number) => Math.round((v - Math.floor(v)) * 4) / 4; // quarter-pixel positioning
   const x0 = Math.floor(x), y0 = Math.floor(y);
-  const { outline, fill } = cursorMask(Math.round(k * 50) / 50, q(x), q(y), Math.round(angle * 2) / 2);
+  const layers = cursorMask(shape, Math.round(k * 50) / 50, q(x), q(y), Math.round(angle * 2) / 2);
+  const outline = layers[0].mask;      // the first layer is the whole silhouette
   const mx = x0 + (outline.ox ?? 0), my = y0 + (outline.oy ?? 0);
   const sh = cursorShadow(press);
   const shadow = Math.max(press > 0.5 ? 0 : 1, Math.round(sh.offset * k));
   paintMask(frame, W, H, mx, my + shadow, outline, BLACK, sh.opacity);
-  paintMask(frame, W, H, mx, my, outline, WHITE, 1);
-  paintMask(frame, W, H, mx, my, fill, BLACK, 1);
+  for (const l of layers) paintMask(frame, W, H, mx, my, l.mask, l.white ? WHITE : BLACK, 1);
 }
 
 function paintRing(frame: Buffer, W: number, H: number, cx: number, cy: number, radius: number, thickness: number, opacity: number) {

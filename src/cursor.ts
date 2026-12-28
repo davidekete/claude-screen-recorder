@@ -7,7 +7,7 @@
 //  - The pointer arrives and settles just before the button goes down.
 // Positions are recording pixels; `pointScale` converts to screen points.
 
-import { pressStrokes, type PositionedMark } from "./zooms.js";
+import { pressStrokes, type CursorShape, type PositionedMark } from "./zooms.js";
 
 type Pt = { x: number; y: number };
 
@@ -23,10 +23,46 @@ export const MOTION = {
   overshoot: { fromPt: 120, share: 0.018, maxPt: 5, correction: 0.14 },
 };
 
+// A resting hand isn't perfectly still: the pointer wanders a few points, slowly, while nothing happens.
+// It eases in once the pointer has settled and back out before the next move or press, so every click
+// still lands exactly on its mark. Smooth and repeatable (sums of slow sines), so preview and export agree.
+// Times are output ms (see idleDrift).
+export const DRIFT = {
+  amplitudePt: 3,      // furthest it strays from where it rests
+  afterMs: 400,        // it starts this long after the pointer comes to rest
+  easeInMs: 900,
+  beforeMs: 120,       // and is back in place this long before the next move or press
+  easeOutMs: 450,
+};
+const DRIFT_WAVES = {
+  x: [[0.11, 0.55, 0.3], [0.23, 0.3, 2.1], [0.41, 0.15, 4.4]],  // [Hz, weight, phase]
+  y: [[0.13, 0.55, 1.7], [0.19, 0.3, 5.2], [0.37, 0.15, 0.6]],
+} as const;
+const wave = (parts: readonly (readonly number[])[], t: number) =>
+  parts.reduce((sum, [hz, w, phase]) => sum + w * Math.sin((2 * Math.PI * hz * t) / 1000 + phase), 0);
+const smooth = (x: number) => { const c = clamp(x, 0, 1); return c * c * (3 - 2 * c); };
+
+/** The resting hand's drift at output time `out`, in screen points. `busy` (output ms, sorted) is when the pointer
+ *  must stay on its path. Worked out in output time so it carries on smoothly across cuts and keeps its slow
+ *  pace inside sped-up clips. */
+export function idleDrift(out: number, busy: [number, number][]): Pt {
+  let since = Infinity, until = Infinity;
+  for (const [a, b] of busy) {
+    if (out >= a && out <= b) return { x: 0, y: 0 };
+    if (b < out) since = Math.min(since, out - b);
+    else if (a > out) { until = a - out; break; }
+  }
+  const r = DRIFT.amplitudePt * smooth((since - DRIFT.afterMs) / DRIFT.easeInMs) * smooth((until - DRIFT.beforeMs) / DRIFT.easeOutMs);
+  return r > 0 ? { x: r * wave(DRIFT_WAVES.x, out), y: r * wave(DRIFT_WAVES.y, out) } : { x: 0, y: 0 };
+}
+
+// The pointer changes shape as it crosses onto or off its target: these shares of a move are spent over each.
+const SHAPE = { leaves: 0.12, arrives: 0.88 };
+
 /** Pace multiplies move durations; null jumps straight to each mark (no movement). */
 export type Pace = number | null;
 
-type Move = { start: number; end: number; from: Pt; to: Pt; bulge: Pt; over: Pt | null; split: number };
+type Move = { start: number; end: number; from: Pt; to: Pt; bulge: Pt; over: Pt | null; split: number; shapes: [CursorShape, CursorShape] };
 
 const minJerk = (x: number) => x * x * x * (10 + x * (-15 + 6 * x));
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -45,21 +81,23 @@ export class CursorPath {
   readonly moves: Move[] = [];
   private readonly rest: Pt;
   private readonly setOffByMark = new Map<PositionedMark, number>();
+  private readonly busy: [number, number][] = [];   // moves and presses, when the pointer must not drift
 
-  constructor(marks: PositionedMark[], private pointScale: number, pace: Pace) {
+  constructor(private marks: PositionedMark[], private pointScale: number, private pace: Pace) {
     this.rest = marks.length ? { x: marks[0].x, y: marks[0].y } : { x: 0, y: 0 };
     let earliest = -Infinity;
     for (let i = 1; i < marks.length; i++) {
       const prev = marks[i - 1], m = marks[i];
       earliest = Math.max(earliest, freeAfter(prev));
       const from = { x: prev.x, y: prev.y }, to = { x: m.x, y: m.y };
+      const shapes: [CursorShape, CursorShape] = [prev.cursor ?? "arrow", m.cursor ?? "arrow"];
       const dx = to.x - from.x, dy = to.y - from.y;
       const dist = Math.hypot(dx, dy);
       if (dist < 0.5) continue;
       const arrive = arriveBy(m);
       if (pace === null) {
         const at = Math.max(earliest, arrive);
-        this.moves.push({ start: at, end: at, from, to, bulge: { x: 0, y: 0 }, over: null, split: 1 });
+        this.moves.push({ start: at, end: at, from, to, bulge: { x: 0, y: 0 }, over: null, split: 1, shapes });
         this.setOffByMark.set(m, at);
         earliest = at;
         continue;
@@ -86,13 +124,23 @@ export class CursorPath {
         bulge: tiny ? { x: 0, y: 0 } : { x: nx * bow, y: ny * bow },
         over: os > 0 ? { x: ux * os, y: uy * os } : null,
         split: os > 0 ? 1 - MOTION.overshoot.correction : 1,
+        shapes,
       });
       this.setOffByMark.set(m, start);
       earliest = start + duration;
     }
+    for (const mv of this.moves) this.busy.push([mv.start, mv.end]);
+    for (const m of marks) for (const [down, up] of pressStrokes(m)) this.busy.push([down - MOTION.settleMs, up + MOTION.releaseMs]);
+    this.busy.sort((a, b) => a[0] - b[0]);
   }
 
-  /** Where the pointer tip is at source time t. */
+  /** When the pointer must stay on its path (moving, or around a press), in source ms, sorted. Null for Jump,
+   *  which has no hand to drift. */
+  busyTimes(): [number, number][] | null {
+    return this.pace === null ? null : this.busy;
+  }
+
+  /** Where the pointer tip is at source time t (before idle drift, which motion.ts adds in output time). */
   at(t: number): Pt {
     let pos = this.rest;
     for (const mv of this.moves) {
@@ -101,6 +149,22 @@ export class CursorPath {
       pos = mv.to;
     }
     return pos;
+  }
+
+  /** What the pointer looks like at source time t. */
+  shapeAt(t: number): CursorShape {
+    for (const mv of this.moves) {
+      if (t < mv.start || t >= mv.end) continue;
+      const tau = (t - mv.start) / (mv.end - mv.start);
+      return tau < SHAPE.leaves ? mv.shapes[0] : tau >= SHAPE.arrives ? mv.shapes[1] : "arrow";
+    }
+    // At rest: the shape for the last mark the pointer has reached.
+    let shape = this.marks[0]?.cursor ?? "arrow";
+    for (const m of this.marks) {
+      const reached = this.moves.find(mv => mv.start === this.setOffByMark.get(m))?.end ?? arriveBy(m);
+      if (reached <= t) shape = m.cursor ?? "arrow";
+    }
+    return shape;
   }
 
   /** Velocity in screen points per second at source time t. */
@@ -130,8 +194,8 @@ export class CursorPath {
 
 /** Screen Studio-style lean while moving: the pointer tilts with its sideways speed, as if chasing the mouse. */
 // Soft limit: the lean grows with speed and eases towards maxDeg instead of hitting a wall, so even a
-// long fast move keeps reacting to its speed (about 5° for a medium move, near 9° only at full tilt).
-export const TILT = { degPerPtPerSec: 0.005, maxDeg: 9 };
+// long fast move keeps reacting to its speed (about 6° for a medium move, near 12° only at full tilt).
+export const TILT = { degPerPtPerSec: 0.0065, maxDeg: 12 };
 export function tiltFor(vxPtPerSec: number) {
   return TILT.maxDeg * Math.tanh((vxPtPerSec * TILT.degPerPtPerSec) / TILT.maxDeg);
 }

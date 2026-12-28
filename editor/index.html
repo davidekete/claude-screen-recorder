@@ -9,12 +9,23 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="title"><span class="dot" aria-hidden="true"></span><span id="file-name">Loading…</span></div>
-    <div class="history">
-      <button id="undo" class="icon-btn" title="Undo (⌘Z)" aria-label="Undo">↶</button>
-      <button id="redo" class="icon-btn" title="Redo (⇧⌘Z)" aria-label="Redo">↷</button>
+    <div class="brand">
+      <span class="logo" aria-hidden="true"><span></span></span>
+      <div class="doc">
+        <span id="file-name" class="doc-name">Loading…</span>
+        <span id="file-meta" class="doc-meta"></span>
+      </div>
     </div>
     <div class="spacer"></div>
+    <div class="history">
+      <button id="undo" class="icon-btn" title="Undo (⌘Z)" aria-label="Undo">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+      </button>
+      <button id="redo" class="icon-btn" title="Redo (⇧⌘Z)" aria-label="Redo">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>
+      </button>
+    </div>
+    <span class="divider" aria-hidden="true"></span>
     <span id="save-state" class="save-state" aria-live="polite"></span>
     <div id="export-area" class="export-area">
       <button id="export" class="primary">Export</button>
@@ -27,30 +38,42 @@
       <div id="preview-wrap" class="preview-wrap">
         <canvas id="preview"></canvas>
       </div>
-      <div class="transport">
-        <button id="to-start" class="icon-btn" title="Go to start" aria-label="Go to start">⏮</button>
-        <button id="play" class="icon-btn play" title="Play / pause (Space)" aria-label="Play">▶</button>
-        <span class="timecode"><span id="time-now">0:00.00</span><span class="muted"> / </span><span id="time-total" class="muted">0:00.00</span></span>
-      </div>
     </section>
 
     <aside id="inspector" class="inspector" aria-label="Settings"></aside>
 
     <section class="timeline" aria-label="Timeline">
-      <div class="timeline-tools">
-        <button id="add-zoom" class="tool" title="Add zoom at playhead (Z)"><span class="swatch zoom"></span>Zoom</button>
-        <button id="add-text" class="tool" title="Add text at playhead (T)"><span class="swatch text"></span>Text</button>
-        <button id="split" class="tool" title="Split clip at playhead (S)">Split</button>
-        <div class="spacer"></div>
-        <label class="scale-label" for="timeline-scale">Timeline zoom</label>
-        <input id="timeline-scale" type="range" min="20" max="400" step="1" value="90">
+      <div class="controlbar">
+        <div class="cb-left">
+          <button id="add-zoom" class="tool" title="Add a zoom at the playhead (Z)">
+            <svg viewBox="0 0 24 24" aria-hidden="true" class="tint zoom"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2M11 8.5v5M8.5 11h5"/></svg>Zoom
+          </button>
+          <button id="add-text" class="tool" title="Add text at the playhead (T)">
+            <svg viewBox="0 0 24 24" aria-hidden="true" class="tint text"><path d="M5 7V5h14v2M12 5v14M9 19h6"/></svg>Text
+          </button>
+          <button id="split" class="tool" title="Split the clip at the playhead (S)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M8 7.5 19 17M8 16.5 19 7"/></svg>Split
+          </button>
+        </div>
+        <div class="cb-center">
+          <button id="to-start" class="icon-btn" title="Go to start (Home)" aria-label="Go to start">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5v14"/><path d="M18 6v12a.6.6 0 0 1-.9.5L9 12.5a.6.6 0 0 1 0-1L17.1 5.5A.6.6 0 0 1 18 6Z" class="fill"/></svg>
+          </button>
+          <button id="play" class="play" title="Play / pause (Space)" aria-label="Play"></button>
+          <span class="timecode"><span id="time-now">0:00.00</span><span class="sep">/</span><span id="time-total" class="total">0:00.00</span></span>
+        </div>
+        <div class="cb-right">
+          <svg viewBox="0 0 24 24" aria-hidden="true" class="scale-icon"><path d="M5 12h14"/></svg>
+          <input id="timeline-scale" type="range" min="20" max="400" step="1" value="90" aria-label="Timeline zoom" title="Timeline zoom">
+          <svg viewBox="0 0 24 24" aria-hidden="true" class="scale-icon"><path d="M5 12h14M12 5v14"/></svg>
+        </div>
       </div>
       <div class="timeline-body">
         <div class="track-labels">
           <div class="ruler-label"></div>
-          <div class="track-label">Clips</div>
-          <div class="track-label">Zooms</div>
-          <div class="track-label">Text</div>
+          <div class="track-label"><span class="dot clip"></span>Clips</div>
+          <div class="track-label"><span class="dot zoom"></span>Zooms</div>
+          <div class="track-label"><span class="dot text"></span>Text</div>
         </div>
         <div id="timeline-scroll" class="timeline-scroll">
           <div id="timeline-inner" class="timeline-inner">

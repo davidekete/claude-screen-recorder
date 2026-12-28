@@ -18,7 +18,7 @@ const STATIC: Record<string, [string, string]> = {
   "/": [path.join(ROOT, "editor", "index.html"), "text/html; charset=utf-8"],
   "/editor.css": [path.join(ROOT, "editor", "editor.css"), "text/css; charset=utf-8"],
 };
-const BROWSER_JS = new Set(["project.js", "motion.js", "zooms.js", "spring.js", "cursor.js", "editor/app.js"]);
+const BROWSER_JS = new Set(["project.js", "motion.js", "zooms.js", "spring.js", "cursor.js", "shapes.js", "editor/app.js"]);
 
 type Editor = { url: string; close: () => Promise<void> };
 const editors = new Map<string, Promise<Editor>>();
