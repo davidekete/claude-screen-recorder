@@ -19,6 +19,12 @@ import { startEditor, closeAllEditors } from "./editor-server.js";
 import { children, probeVideo } from "./render.js";
 import type { CursorShape, Mark, MarkKind } from "./zooms.js";
 
+// With a command (setup, doctor, uninstall, --help), this is the installer's CLI; with none, it's the MCP server.
+if (process.argv[2]) {
+  const { main } = await import("./setup.js");
+  process.exit(await main(process.argv.slice(2)));
+}
+
 const run = promisify(execFile);
 
 // Claude desktop starts MCP servers with a minimal PATH, so use absolute paths.

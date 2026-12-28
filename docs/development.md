@@ -13,7 +13,7 @@ npm run build:helper   # Swift → dist/sck-recorder and dist/SCKRecorder.app (A
 npm test               # builds, then runs the tests
 ```
 
-Point your MCP client at `dist/index.js` in the clone (see the [README](../README.md#install)). Check the helper's permission from Terminal with `./dist/sck-recorder --check`.
+Then `node dist/index.js setup` adds your clone to Claude Desktop and Claude Code (see [Install](install.md)). Check the helper's permission from Terminal with `./dist/sck-recorder --check`.
 
 ## Scripts
 
@@ -42,6 +42,7 @@ Point your MCP client at `dist/index.js` in the clone (see the [README](../READM
 | `src/edit.ts` | Loading and saving edits, planning, and render jobs |
 | `src/editor-server.ts`, `src/editor/app.ts`, `editor/` | The editor's local server, its browser code, and its page and styles |
 | `src/render-cli.ts`, `src/editor-cli.ts` | The command-line entry points |
+| `src/setup.ts`, `install.sh` | `claude-screen-recorder setup`, `doctor` and `uninstall`, and the one-line installer |
 | `test/core.test.mjs` | Tests for planning, motion, the edit file and rendering helpers |
 
 `src/project.ts`, `src/zooms.ts`, `src/cursor.ts`, `src/spring.ts`, `src/shapes.ts` and `src/motion.ts` run in both Node and the browser, so they must not import Node modules.
@@ -51,4 +52,6 @@ Point your MCP client at `dist/index.js` in the clone (see the [README](../READM
 1. Update `version` in `package.json` and add an entry to `CHANGELOG.md`.
 2. `npm test`
 3. `npm pack`. This builds the TypeScript and the helper (`prepack`) and writes `claude-screen-recorder-<version>.tgz`.
-4. Create a GitHub release tagged `v<version>` and attach the tarball twice: once as `claude-screen-recorder-<version>.tgz` and once as `claude-screen-recorder.tgz`, which the README's install command downloads.
+4. Create a GitHub release tagged `v<version>` and attach the tarball twice: once as `claude-screen-recorder-<version>.tgz` and once as `claude-screen-recorder.tgz`, which `install.sh` and the README download from the latest release.
+
+macOS ties Screen Recording permission to the helper's exact build. Leave `helper/` (including `Info.plist`'s version) unchanged unless the helper itself changes, so people who update don't have to allow it again.

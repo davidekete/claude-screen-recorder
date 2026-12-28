@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Install claude-screen-recorder and set it up for Claude, in one line:
+#
+#   curl -fsSL https://raw.githubusercontent.com/davidekete/claude-screen-recorder/main/install.sh | bash
+#
+# Installs Node and ffmpeg with Homebrew if they're missing (asking first), installs the latest release with npm,
+# then runs `claude-screen-recorder setup`. Arguments are passed to setup: `| bash -s -- --yes` answers yes to all.
+set -eo pipefail
+
+PACKAGE="https://github.com/davidekete/claude-screen-recorder/releases/latest/download/claude-screen-recorder.tgz"
+
+bold() { printf '\033[1m%s\033[0m\n' "$1"; }
+die() { printf '\033[31m✗\033[0m %s\n' "$1" >&2; exit 1; }
+ask() { # ask "question" → 0 for yes (default yes; yes when there's no terminal to ask on)
+  local answer=""
+  if [ -r /dev/tty ]; then read -r -p "  ? $1 [Y/n] " answer < /dev/tty || true; fi
+  case "$answer" in [nN]*) return 1 ;; *) return 0 ;; esac
+}
+
+[ "$(uname -s)" = "Darwin" ] || die "claude-screen-recorder runs on macOS only."
+bold "Installing claude-screen-recorder"
+
+# Homebrew's usual places, in case this shell's PATH doesn't have them.
+for dir in /opt/homebrew/bin /usr/local/bin; do
+  case ":$PATH:" in *":$dir:"*) ;; *) [ -d "$dir" ] && PATH="$dir:$PATH" ;; esac
+done
+
+node_ok() { command -v node >/dev/null 2>&1 && [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 20 ]; }
+if ! node_ok; then
+  if command -v brew >/dev/null 2>&1 && ask "Node.js 20 or later is needed. Install it with Homebrew?"; then
+    brew install node
+  fi
+  node_ok || die "Install Node.js 20 or later (https://nodejs.org, or Homebrew: brew install node), then run this again."
+fi
+
+# npm's global folder, unless it needs sudo: then a folder in your home.
+ROOT="$(npm root -g)"; PREFIX="$(npm prefix -g)"
+if [ -w "$ROOT" ] && [ -w "$PREFIX/bin" ]; then
+  npm install -g --no-fund --no-audit "$PACKAGE"
+  BIN="$PREFIX/bin/claude-screen-recorder"
+else
+  echo "  npm's global folder needs admin rights, so installing into ~/.local instead."
+  npm install -g --no-fund --no-audit --prefix "$HOME/.local" "$PACKAGE"
+  BIN="$HOME/.local/bin/claude-screen-recorder"
+fi
+
+echo
+if [ -r /dev/tty ]; then "$BIN" setup "$@" < /dev/tty; else "$BIN" setup "$@"; fi
