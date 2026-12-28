@@ -37,7 +37,7 @@ Then `node dist/index.js setup` adds your clone to Claude Desktop and Claude Cod
 | `src/spring.ts` | Springs and the camera animation styles |
 | `src/motion.ts` | The motion track: camera, pointer, rings and text per output frame, plus motion blur exposures |
 | `src/project.ts` | The edit file's types, defaults, validation, time mapping (cuts and speed) and idle trimming |
-| `src/render.ts` | The renderer: decodes with ffmpeg, composites frames in Node, encodes with ffmpeg |
+| `src/render.ts`, `src/render-worker.ts` | The renderer: decodes with ffmpeg, composites frames on worker threads, encodes with ffmpeg |
 | `src/shapes.ts`, `src/textimage.ts` | Pointer shapes, and text drawn by macOS |
 | `src/edit.ts` | Loading and saving edits, planning, and render jobs |
 | `src/editor-server.ts`, `src/editor/app.ts`, `editor/` | The editor's local server, its browser code, and its page and styles |

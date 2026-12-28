@@ -613,3 +613,42 @@ test("a click squeezes the pointer visibly, then it pops back past full size", (
   assert.ok(Math.max(...sizes) > 1.01, "pops past full size on release");
   assert.ok(Math.abs(at(up + 600) - 1) < 0.005, "and settles");
 });
+
+// ---- Rendering on worker threads
+
+import { renderProject } from "../dist/render.js";
+import { existsSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+
+const FFMPEG = process.env.FFMPEG_PATH ?? "/opt/homebrew/bin/ffmpeg";
+test("rendering on worker threads gives exactly the same frames as one thread", { skip: !existsSync(FFMPEG) && "no ffmpeg" }, async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "csr-render-"));
+  try {
+    const input = path.join(dir, "in.mp4");
+    // A moving test pattern that stops for the last second, so the still-scene shortcut is used too.
+    execFileSync(FFMPEG, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=3",
+      "-vf", "trim=0:2,tpad=stop_mode=clone:stop_duration=1", "-pix_fmt", "yuv420p", input]);
+    const marks = positioned([
+      { t: 400, label: "a", kind: "click", x: 60, y: 60 },
+      { t: 1500, label: "b", kind: "click", x: 260, y: 180 },
+    ]);
+    const project = defaultProject({ width: 320, height: 240 }, 3000, planZooms(marks, 3000, 2));
+    project.background.enabled = true;
+    project.cursor.clickRings = true;
+    const run = async workers => {
+      const frames = [];
+      await renderProject({
+        ffmpeg: FFMPEG, input, output: path.join(dir, `out-${workers}.mp4`), project, marks, pointScale: 1,
+        assetsDir: dir, workers, onFrame: (n, f) => frames.push(createHash("sha1").update(f).digest("hex")),
+      });
+      return frames;
+    };
+    const one = await run(1), many = await run(3);
+    assert.equal(one.length, 90);
+    assert.deepEqual(many, one);
+    assert.ok(existsSync(path.join(dir, "out-3.mp4")));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

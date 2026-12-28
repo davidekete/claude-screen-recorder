@@ -6,8 +6,10 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import os from "node:os";
+import { Worker } from "node:worker_threads";
 import { rename, unlink } from "node:fs/promises";
-import { backdropSampler, computeTrack, cursorShadow, exposures, roundRectDistance, RING_COLOR } from "./motion.js";
+import { backdropSampler, computeTrack, cursorShadow, exposures, roundRectDistance, RING_COLOR, type FrameState, type Track } from "./motion.js";
 import { SHAPES, rotated, type Poly } from "./shapes.js";
 import { contentRect, rgb, type EditProject } from "./project.js";
 import { decodeRgba, textImage, textSpec } from "./textimage.js";
@@ -45,16 +47,18 @@ export type RenderOptions = {
   bitrate?: string;
   height?: number;        // output height in pixels, keeping the shape; default: the recording's own size
   onProgress?: (frame: number, total: number) => void;
+  workers?: number;       // threads compositing frames; default: from the CPU count and memory (1 = this thread only)
+  onFrame?: (n: number, frame: Buffer) => void;  // each finished frame, in order, before encoding (for tests)
 };
 
-type Planes = { y: Uint8Array; u: Uint8Array; v: Uint8Array };
-type OverlayImage = { x: number; y: number; w: number; h: number; Y: Uint8Array; U: Uint8Array; V: Uint8Array; A: Float32Array; Ac: Float32Array };
+export type Planes = { y: Uint8Array; u: Uint8Array; v: Uint8Array };
+export type OverlayImage = { x: number; y: number; w: number; h: number; Y: Uint8Array; U: Uint8Array; V: Uint8Array; A: Float32Array; Ac: Float32Array };
 
 export async function renderProject(o: RenderOptions): Promise<{ frames: number; video: VideoInfo }> {
   const video = o.video ?? await probeVideo(o.ffmpeg, o.input);
   const { width: W, height: H, fps } = video;
   const project: EditProject = { ...o.project, video: { width: W, height: H } };
-  const ySize = W * H, cw = W / 2, ch = H / 2, cSize = cw * ch, frameSize = ySize + 2 * cSize;
+  const frameSize = W * H * 1.5;
 
   const outH = o.height ? Math.round(o.height / 2) * 2 : H;
   const outW = o.height ? Math.round((W * outH) / H / 2) * 2 : W;
@@ -63,9 +67,7 @@ export async function renderProject(o: RenderOptions): Promise<{ frames: number;
   const pointerShutter = project.cursor.blur === false ? 0 : Math.max(shutter, POINTER_SHUTTER);
   const track = computeTrack(project, o.marks, fps, o.pointScale);
   const total = track.frames.length;
-  const bg = project.background;
-  const content = contentRect(project);
-  const backdrop = bg.enabled ? makeBackdrop(project) : null;
+  const backdrop = project.background.enabled ? makeBackdrop(project) : null;
   const overlays = await Promise.all(project.overlays.map(async ov => {
     const png = await textImage(textSpec(ov, { width: W, height: H }), o.assetsDir);
     return toOverlayImage(await decodeRgba(o.ffmpeg, png), ov.x * W, ov.y * H);
@@ -98,8 +100,10 @@ export async function renderProject(o: RenderOptions): Promise<{ frames: number;
   enc.stdin!.on("error", () => {}); // a dead encoder is reported through its exit code below
 
   // Source frames arrive in order; each output frame takes the newest one at or before its source time.
+  // They're in shared memory, so worker threads read them without a copy.
+  const sharedFrame = () => Buffer.from(new SharedArrayBuffer(frameSize));
   async function* sourceFrames() {
-    let frame = Buffer.allocUnsafe(frameSize);
+    let frame = sharedFrame();
     let filled = 0;
     for await (const chunk of dec.stdout as AsyncIterable<Buffer>) {
       for (let off = 0; off < chunk.length;) {
@@ -108,7 +112,7 @@ export async function renderProject(o: RenderOptions): Promise<{ frames: number;
         filled += take; off += take;
         if (filled === frameSize) {
           yield frame;
-          frame = Buffer.allocUnsafe(frameSize);
+          frame = sharedFrame();
           filled = 0;
         }
       }
@@ -116,6 +120,178 @@ export async function renderProject(o: RenderOptions): Promise<{ frames: number;
   }
 
   /** The background and the recording as the camera sees them, without pointer, rings or text. */
+
+  const setup: CompositeSetup = {
+    W, H, project, frames: track.frames, shutter, pointerShutter, backdrop, overlays,
+  };
+  const threads = o.workers ?? defaultWorkers(frameSize, total);
+
+  // Output frames in jobs of a few consecutive ones, each with the source frames it shows.
+  async function* jobs(): AsyncGenerator<Job> {
+    const frames = sourceFrames();
+    let current: Buffer | null = null;
+    let currentIndex = -1;
+    let ended = false;
+    for (let n0 = 0; n0 < total; n0 += JOB_FRAMES) {
+      const job: Job = { frames: [], sources: [] };
+      for (let n = n0; n < Math.min(total, n0 + JOB_FRAMES); n++) {
+        const want = Math.round((track.frames[n].src * fps) / 1000);
+        while (!ended && currentIndex < want) {
+          const r = await frames.next();
+          if (r.done) { ended = true; break; }
+          current = r.value;
+          currentIndex++;
+        }
+        if (!current) throw new Error("no frames decoded");
+        if (job.sources.at(-1)?.[0] !== currentIndex) job.sources.push([currentIndex, current.buffer as SharedArrayBuffer]);
+        job.frames.push({ n, src: currentIndex });
+      }
+      yield job;
+    }
+  }
+
+  let written = 0;
+  const write = async (frame: Buffer) => {
+    o.onFrame?.(written, frame);
+    if (!enc.stdin!.write(frame)) await Promise.race([once(enc.stdin!, "drain"), encClosed]);
+    if (enc.exitCode !== null) throw new Error("encoder stopped early");
+    written++;
+    if (written % 15 === 0) o.onProgress?.(written, total);
+  };
+
+  let killedDecoder = false;
+  const pool = threads > 1 ? new Pool(threads, setup) : null;
+  try {
+    if (!pool) {
+      const composite = makeCompositor(setup);
+      for await (const job of jobs()) {
+        const sources = new Map(job.sources.map(([i, sab]) => [i, Buffer.from(sab)]));
+        for (const f of job.frames) await write(composite(sources.get(f.src)!, f.n, f.src));
+      }
+    } else {
+      // Jobs finish out of order; frames go to the encoder in order.
+      const done = new Map<number, Buffer>();
+      let flushing: Promise<void> = Promise.resolve();
+      const flush = async () => {
+        for (let f = done.get(written); f; f = done.get(written)) { done.delete(written); await write(f); }
+      };
+      // The first failure stops the render. Every job's failure is caught here, so jobs still running when the
+      // render stops can't reject unhandled and take the whole server down with them.
+      let failed: { error: unknown } | null = null;
+      const running = new Set<Promise<void>>();
+      for await (const job of jobs()) {
+        while (running.size >= threads && !failed) await Promise.race(running);
+        if (failed) break;
+        const task: Promise<void> = pool.run(job).then(outs => {
+          outs.forEach((f, i) => done.set(job.frames[i].n, f));
+          flushing = flushing.then(flush);
+          return flushing;
+        }).catch(error => { failed ??= { error }; }).finally(() => running.delete(task));
+        running.add(task);
+      }
+      await Promise.all(running);
+      if (failed) throw (failed as { error: unknown }).error;
+    }
+    if (written !== total) throw new Error(`only ${written} of ${total} frames were made`);
+    enc.stdin!.end();
+    if (dec.exitCode === null) { killedDecoder = true; dec.kill("SIGKILL"); } // the rest of the recording was cut
+    dec.stdout!.destroy(); // drop frames nobody will read; otherwise the decoder's "close" never fires and the render hangs
+  } catch (e) {
+    dec.kill("SIGKILL");
+    dec.stdout?.destroy();
+    enc.kill("SIGKILL");
+    await Promise.all([decClosed, encClosed]);
+    await unlink(partial).catch(() => {});
+    throw new Error(`Render failed at frame ${written}: ${(e as Error).message}\n${logs.dec}${logs.enc}`.trim());
+  } finally {
+    await pool?.close();
+    children.delete(dec); children.delete(enc);
+  }
+  const [dc, ec] = await Promise.all([decClosed, encClosed]);
+  const failure = dc !== 0 && !killedDecoder ? `ffmpeg could not decode ${o.input} (exit ${dc}):\n${logs.dec}`
+    : ec !== 0 ? `ffmpeg could not encode ${o.output} (exit ${ec}):\n${logs.enc}` : null;
+  if (failure) {
+    await unlink(partial).catch(() => {});
+    throw new Error(failure);
+  }
+  await rename(partial, o.output);
+  o.onProgress?.(total, total);
+  return { frames: total, video };
+}
+
+// --- Compositing, in this thread or in workers --------------------------------------------------------
+
+/** Everything needed to composite frames: plain data, so it can be sent to worker threads. */
+export type CompositeSetup = {
+  W: number; H: number;
+  project: EditProject;
+  frames: FrameState[];
+  shutter: number;           // camera motion blur
+  pointerShutter: number;    // pointer motion blur
+  backdrop: Planes | null;
+  overlays: OverlayImage[];
+};
+type Job = { frames: { n: number; src: number }[]; sources: [number, SharedArrayBuffer][] };
+const JOB_FRAMES = 4;
+
+/** Threads to composite with: one per spare core, as many as memory comfortably allows. Short renders stay in this thread. */
+function defaultWorkers(frameSize: number, total: number): number {
+  if (total < 90) return 1;
+  const cores = Math.max(1, (os.availableParallelism?.() ?? os.cpus().length) - 1);
+  // Measured: about 24 frames' worth of memory per worker (its job's source and output frames, the cached scene,
+  // blur buffers, and garbage not yet collected). Use at most a fifth of the Mac's memory, and 4 GB.
+  const perWorker = frameSize * 24;
+  const budget = Math.min(os.totalmem() / 5, 4 * 1024 ** 3);
+  return Math.max(1, Math.min(cores, 8, Math.floor(budget / perWorker)));
+}
+
+/** Worker threads that composite jobs of frames. */
+class Pool {
+  private readonly all: Worker[] = [];
+  private readonly idle: Worker[] = [];
+  private readonly waiting: ((w: Worker) => void)[] = [];
+  constructor(size: number, setup: CompositeSetup) {
+    for (let i = 0; i < size; i++) {
+      const w = new Worker(new URL("./render-worker.js", import.meta.url), { workerData: setup });
+      w.unref();
+      this.all.push(w);
+      this.idle.push(w);
+    }
+  }
+  async run(job: Job): Promise<Buffer[]> {
+    const w = this.idle.pop() ?? await new Promise<Worker>(res => this.waiting.push(res));
+    try {
+      return await new Promise<Buffer[]>((resolve, reject) => {
+        const done = () => { w.off("message", onMessage); w.off("error", onError); w.off("exit", onExit); };
+        const onMessage = (m: { outs?: ArrayBuffer[]; error?: string }) => {
+          done();
+          if (m.error) reject(new Error(`a render thread failed: ${m.error}`));
+          else resolve(m.outs!.map(b => Buffer.from(b)));
+        };
+        const onError = (e: Error) => { done(); reject(e); };
+        const onExit = (code: number) => { done(); reject(new Error(`a render thread stopped (exit ${code})`)); };
+        w.on("message", onMessage); w.once("error", onError); w.once("exit", onExit);
+        w.postMessage(job);
+      });
+    } finally {
+      const next = this.waiting.shift();
+      if (next) next(w); else this.idle.push(w);
+    }
+  }
+  async close() {
+    await Promise.all(this.all.map(w => w.terminate()));
+  }
+}
+
+/** Composites frame n of the track from its source frame. Keeps the last scene, so a still camera on an unchanged
+ *  screen (common in screen recordings) costs a copy instead of a resample. */
+export function makeCompositor(setup: CompositeSetup): (src: Buffer, n: number, srcIndex: number) => Buffer {
+  const { W, H, project, frames, shutter, pointerShutter, backdrop, overlays } = setup;
+  const ySize = W * H, cw = W / 2, ch = H / 2, cSize = cw * ch, frameSize = ySize + 2 * cSize;
+  const bg = project.background;
+  const content = contentRect(project);
+  const track = { frames } as Track;
+
   const scene = (src: Buffer, view: { scale: number; left: number; top: number }): Buffer => {
     const s = view.scale, L = view.left, T = view.top, step = 1 / s;
     const out = Buffer.allocUnsafe(frameSize);
@@ -150,13 +326,21 @@ export async function renderProject(o: RenderOptions): Promise<{ frames: number;
     return out;
   };
 
-  const composite = (src: Buffer, n: number): Buffer => {
-    const st = track.frames[n];
+  let last: { src: Buffer; srcIndex: number; scale: number; left: number; top: number; out: Buffer } | null = null;
+  const sceneOnce = (src: Buffer, srcIndex: number, view: { scale: number; left: number; top: number }): Buffer => {
+    const same = last && last.scale === view.scale && last.left === view.left && last.top === view.top &&
+      (last.srcIndex === srcIndex || last.src.equals(src));
+    if (!same) last = { src, srcIndex, scale: view.scale, left: view.left, top: view.top, out: scene(src, view) };
+    return Buffer.from(last!.out);  // a copy: the pointer, rings and text are drawn onto it
+  };
+
+  return (src: Buffer, n: number, srcIndex: number): Buffer => {
+    const st = frames[n];
     const { scale: s, left: L, top: T } = st;
     const moments = exposures(track, n, shutter, W, H);
     const pointerMoments = pointerShutter === shutter ? moments : exposures(track, n, pointerShutter, W, H);
     const cameraMoves = moments !== null && (moments[0].scale !== s || moments[0].left !== L || moments[0].top !== T);
-    const out = moments && cameraMoves ? average(moments.map(m => () => scene(src, m)), frameSize) : scene(src, st);
+    const out = moments && cameraMoves ? average(moments.map(m => () => scene(src, m)), frameSize) : sceneOnce(src, srcIndex, st);
 
     for (const ring of st.rings) {
       paintRing(out, W, H, (ring.x - L) * s, (ring.y - T) * s, ring.radius * s, ring.thickness * s, ring.opacity);
@@ -172,51 +356,6 @@ export async function renderProject(o: RenderOptions): Promise<{ frames: number;
     for (const { index, alpha } of st.overlays) blendOverlay(out, W, H, overlays[index], alpha);
     return out;
   };
-
-  let n = 0;
-  let killedDecoder = false;
-  try {
-    const frames = sourceFrames();
-    let current: Buffer | null = null;
-    let currentIndex = -1;
-    let ended = false;
-    for (; n < total; n++) {
-      const want = Math.round((track.frames[n].src * fps) / 1000);
-      while (!ended && currentIndex < want) {
-        const r = await frames.next();
-        if (r.done) { ended = true; break; }
-        current = r.value;
-        currentIndex++;
-      }
-      if (!current) throw new Error("no frames decoded");
-      const out = composite(current, n);
-      if (!enc.stdin!.write(out)) await Promise.race([once(enc.stdin!, "drain"), encClosed]);
-      if (enc.exitCode !== null) throw new Error("encoder stopped early");
-      if (n % 15 === 0) o.onProgress?.(n, total);
-    }
-    enc.stdin!.end();
-    if (dec.exitCode === null) { killedDecoder = true; dec.kill("SIGKILL"); } // the rest of the recording was cut
-    dec.stdout!.destroy(); // drop frames nobody will read; otherwise the decoder's "close" never fires and the render hangs
-  } catch (e) {
-    dec.kill("SIGKILL");
-    dec.stdout?.destroy();
-    enc.kill("SIGKILL");
-    await Promise.all([decClosed, encClosed]);
-    await unlink(partial).catch(() => {});
-    throw new Error(`Render failed at frame ${n}: ${(e as Error).message}\n${logs.dec}${logs.enc}`.trim());
-  } finally {
-    children.delete(dec); children.delete(enc);
-  }
-  const [dc, ec] = await Promise.all([decClosed, encClosed]);
-  const failure = dc !== 0 && !killedDecoder ? `ffmpeg could not decode ${o.input} (exit ${dc}):\n${logs.dec}`
-    : ec !== 0 ? `ffmpeg could not encode ${o.output} (exit ${ec}):\n${logs.enc}` : null;
-  if (failure) {
-    await unlink(partial).catch(() => {});
-    throw new Error(failure);
-  }
-  await rename(partial, o.output);
-  o.onProgress?.(total, total);
-  return { frames: total, video };
 }
 
 /** ffmpeg processes of renders in progress, so the server can stop them when it exits. */
