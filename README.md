@@ -56,6 +56,48 @@ claude-screen-recorder-editor ~/Movies/claude-recordings/demo.mp4
 claude-screen-recorder-render ~/Movies/claude-recordings/demo.mp4 --trim-idle --height 1080
 ```
 
+## How it works
+
+### Recording
+
+Claude starts a recording through the MCP server. The server launches SCK Recorder, a small ScreenCaptureKit helper, which records the window as plain video. The pointer, zooms and styling are not in this video. They're added later, so you can still change them.
+
+![Claude calls start_recording on the screen-recorder MCP server, which launches SCK Recorder; it records the window to demo.mp4 as plain video](docs/images/recording-start.svg)
+
+As Claude works, it tells the recorder what it just did. Each action is saved as a *mark*: what kind of action it was, where, and when. The video keeps recording the whole time.
+
+![While demo.mp4 records continuously, each of Claude's actions (click, type, click) becomes a mark in demo.marks.json with its time and position](docs/images/recording-marks.svg)
+
+### Motion
+
+The marks are turned into zooms, which you can change in the editor. From the marks and your edit, everything that moves is worked out ahead of time into a *motion track*, one state per frame. The editor preview and the export both draw from that same track, so what you preview is exactly what you export.
+
+![demo.marks.json gives planned zooms in demo.edit.json; both feed one motion track, which the editor preview and the export both draw from](docs/images/motion-overview.svg)
+
+**Zooms.** Each action gets a window, from just before it to 2.5 s after. Windows that overlap or sit close together merge into one zoom, so the camera doesn't bounce in and out between nearby clicks.
+
+![Three actions close together have overlapping windows that merge into one zoom; a later action on its own gets its own zoom](docs/images/zoom-planning.svg)
+
+**The camera arrives before the click.** Each zoom starts early enough to have settled before the button goes down, so the click lands on a steady frame. The camera eases in without overshooting.
+
+![A graph of zoom over time: the camera starts moving early, eases from 1× to 2×, and is settled before the click](docs/images/camera-timing.svg)
+
+**The pointer moves like a hand.** It follows a gentle arc, speeding up and then slowing down into the target. On a click it squeezes to 76% of its size, holds, then pops back just past full size.
+
+![Left: dots along an arc, close together at the start and end and spread out in the middle. Right: pointer size dips to 76% on press and pops back past 100% on release](docs/images/pointer.svg)
+
+[How the motion works](docs/motion.md) has the details.
+
+### Exporting
+
+ffmpeg decodes the recording into raw frames in shared memory. Worker threads, one per spare core, each draw a few frames at a time. The finished frames are put back in order and sent to Apple's hardware encoder.
+
+![ffmpeg decodes demo.mp4 into shared memory; threads 1 to N each draw a few frames; the frames go back in order to ffmpeg's hardware H.264 encoder, giving demo.edited.mp4](docs/images/export-pipeline.svg)
+
+Each thread draws a frame in layers, from the bottom up. When the camera holds still on a screen that hasn't changed, the thread reuses the last frame it drew. The video is written to a separate file and moved into place only when the export succeeds, so a failed export never replaces a good video.
+
+![The layers of a frame, bottom to top: background, recording zoomed with rounded corners, motion blur, click rings, pointer, text](docs/images/frame-layers.svg)
+
 ## Docs
 
 - [Install](docs/install.md): what setup does, manual setup, updating, uninstalling and troubleshooting
