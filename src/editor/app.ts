@@ -2,7 +2,8 @@
 // rings, text timing), so what plays here is what exports.
 
 import { TimeMap, contentRect, newId, newOverlay, LIMITS, FONTS, type CameraStyle, type EditProject, type FontKey, type Smoothing, type TextOverlay } from "../project.js";
-import { computeTrack, backdropSampler, cursorShadow, overlayOutSpan, rotatePolygon, ARROW_FILL, ARROW_OUTLINE, RING_COLOR, type FrameState, type Track } from "../motion.js";
+import { computeTrack, backdropSampler, cursorShadow, overlayOutSpan, RING_COLOR, type FrameState, type Track } from "../motion.js";
+import { SHAPES, rotated, type Poly } from "../shapes.js";
 import { positioned, panFromPoint, ZOOM, type Mark, type ZoomRange } from "../zooms.js";
 
 type SessionData = {
@@ -39,6 +40,25 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string, 
   }
   for (const c of children) if (c !== null && c !== undefined && c !== false) el.append(c);
   return el;
+}
+
+const ICONS = {
+  play: '<svg viewBox="0 0 24 24" class="is-play"><path class="fill" d="M7 5.2v13.6a1 1 0 0 0 1.5.86l11-6.8a1 1 0 0 0 0-1.72l-11-6.8A1 1 0 0 0 7 5.2Z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24"><rect class="fill" x="6" y="5" width="4.2" height="14" rx="1.2"/><rect class="fill" x="13.8" y="5" width="4.2" height="14" rx="1.2"/></svg>',
+  back: '<svg viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>',
+  trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
+  chevron: '<svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>',
+  split: '<svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M8 7.5 19 17M8 16.5 19 7"/></svg>',
+  wand: '<svg viewBox="0 0 24 24"><path d="m4 20 11-11M14 4v3M18.5 5.5l-2 2M20 10h-3M12.5 5.5l1.5 1.5"/></svg>',
+  zoom: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>',
+  text: '<svg viewBox="0 0 24 24"><path d="M5 7V5h14v2M12 5v14M9 19h6"/></svg>',
+} as const;
+/** An inline icon (our own static SVG strings, never user text). */
+function icon(name: keyof typeof ICONS, cls = "icon") {
+  const s = h("span", { class: cls, "aria-hidden": "true" });
+  s.innerHTML = ICONS[name];
+  s.style.display = "inline-flex";
+  return s;
 }
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -242,7 +262,7 @@ function pause() {
 function togglePlay() { playing ? pause() : play(); }
 function updatePlayButton() {
   const b = $("play");
-  b.textContent = playing ? "❚❚" : "▶";
+  b.replaceChildren(icon(playing ? "pause" : "play"));
   b.setAttribute("aria-label", playing ? "Pause" : "Play");
 }
 
@@ -283,7 +303,7 @@ function layoutCanvas() {
   const r = $("preview-wrap").getBoundingClientRect();
   const { width: W, height: H } = project.video;
   const wide = window.matchMedia("(min-width: 1024px)").matches;
-  const availW = Math.max(50, r.width - 32), availH = wide ? Math.max(50, r.height - 32) : Infinity;
+  const availW = Math.max(50, r.width - 56), availH = wide ? Math.max(50, r.height - 56) : Infinity; // .preview-wrap padding
   const scale = Math.min(availW / W, availH / H);
   const cssW = Math.floor(W * scale), cssH = Math.floor(H * scale);
   canvas.style.width = `${cssW}px`;
@@ -333,10 +353,12 @@ function getBackdrop() {
   return off;
 }
 
-function polygon(poly: [number, number][], x: number, y: number, s: number) {
+function polygons(polys: Poly[], x: number, y: number, s: number) {
   const p = new Path2D();
-  poly.forEach(([px, py], i) => (i ? p.lineTo(x + px * s, y + py * s) : p.moveTo(x + px * s, y + py * s)));
-  p.closePath();
+  for (const poly of polys) {
+    poly.forEach(([px, py], i) => (i ? p.lineTo(x + px * s, y + py * s) : p.moveTo(x + px * s, y + py * s)));
+    p.closePath();
+  }
   return p;
 }
 
@@ -377,17 +399,17 @@ function draw() {
     ctx.globalAlpha = 1;
   }
   if (st.cursor) {
-    const { x, y, scale, press, angle } = st.cursor;
-    const outlinePoly = rotatePolygon(ARROW_OUTLINE, angle), fillPoly = rotatePolygon(ARROW_FILL, angle);
+    const { x, y, scale, press, angle, shape } = st.cursor;
+    const layers = SHAPES[shape].map(l => ({ white: l.white, polys: rotated(l.polys, angle) }));
     const sh = cursorShadow(press);
     ctx.globalAlpha = sh.opacity;
     ctx.fillStyle = "#000";
-    ctx.fill(polygon(outlinePoly, x, y + sh.offset * scale, scale));
+    ctx.fill(polygons(layers[0].polys, x, y + sh.offset * scale, scale));
     ctx.globalAlpha = 1;
-    ctx.fillStyle = "#fff";
-    ctx.fill(polygon(outlinePoly, x, y, scale));
-    ctx.fillStyle = "#000";
-    ctx.fill(polygon(fillPoly, x, y, scale));
+    for (const l of layers) {
+      ctx.fillStyle = l.white ? "#fff" : "#000";
+      ctx.fill(polygons(l.polys, x, y, scale));
+    }
   }
 
   // Text stays fixed on screen, above the camera.
@@ -517,6 +539,7 @@ function fitTimeline() {
   const width = scroller.clientWidth - PAD * 2 - 8;
   pps = clamp(width / Math.max(1, map.duration / 1000), 20, 400);
   $<HTMLInputElement>("timeline-scale").value = String(Math.round(pps));
+  paintRange($<HTMLInputElement>("timeline-scale"));
 }
 
 function renderTimeline() {
@@ -572,14 +595,15 @@ function item(kind: Kind, id: string, x: number, w: number, label: string, badge
     role: "button", tabindex: 0, "aria-label": `${kind} ${label}`, "data-kind": kind, "data-id": id,
   },
   h("div", { class: "handle start", "data-handle": "start" }),
+  kind !== "clip" ? icon(kind, "item-icon") : null,
   h("span", { class: "label" }, label),
   badge ? h("span", { class: "badge" }, badge) : null,
   h("div", { class: "handle end", "data-handle": "end" }));
   el.style.left = `${x}px`;
   el.style.width = `${Math.max(6, w)}px`;
   if (rows > 1) {
-    const laneH = 44 - 12, gap = 2, hh = (laneH - gap * (rows - 1)) / rows;
-    el.style.top = `${6 + row * (hh + gap)}px`;
+    const laneH = 46 - 14, gap = 2, hh = (laneH - gap * (rows - 1)) / rows; // lane height and insets as in editor.css
+    el.style.top = `${7 + row * (hh + gap)}px`;
     el.style.bottom = "auto";
     el.style.height = `${hh}px`;
   }
@@ -774,22 +798,39 @@ function deleteSelected() {
 
 // --- Inspector --------------------------------------------------------------------------------------
 
+/** Paint a range input's filled part (the track shows the value as a bar). */
+function paintRange(input: HTMLInputElement) {
+  const min = Number(input.min || 0), max = Number(input.max || 100);
+  input.style.setProperty("--fill", `${((Number(input.value) - min) / (max - min || 1)) * 100}%`);
+}
+document.addEventListener("input", e => {
+  const t = e.target as HTMLInputElement;
+  if (t instanceof HTMLInputElement && t.type === "range") paintRange(t);
+});
+
 type SliderOpts = { min: number; max: number; step: number; format: (v: number) => string; hint?: string };
 function slider(label: string, value: number, o: SliderOpts, onInput: (v: number) => void) {
   const id = `f-${newId()}`;
   const out = h("span", { class: "value" }, o.format(value));
   const input = h("input", { type: "range", id, min: o.min, max: o.max, step: o.step, value });
+  paintRange(input);
   input.addEventListener("input", () => { const v = Number(input.value); out.textContent = o.format(v); onInput(v); });
   return h("div", { class: "field" }, h("div", { class: "field-head" }, h("label", { htmlFor: id }, label), out), input,
     o.hint ? h("div", { class: "hint" }, o.hint) : null);
+}
+function switchInput(label: string, checked: boolean, onChange: (v: boolean) => void) {
+  const input = h("input", { type: "checkbox", role: "switch", checked, "aria-label": label, title: label });
+  input.addEventListener("change", () => onChange(input.checked));
+  return input;
 }
 function toggle(label: string, checked: boolean, onChange: (v: boolean) => void) {
   const input = h("input", { type: "checkbox", role: "switch", checked });
   input.addEventListener("change", () => onChange(input.checked));
   return h("label", { class: "switch" }, h("span", {}, label), input);
 }
-function segmented<T extends string | number>(label: string, options: { value: T; label: string }[], current: T, onChange: (v: T) => void) {
-  const group = h("div", { class: "segmented", role: "radiogroup", "aria-label": label });
+function segmented<T extends string | number>(label: string, options: { value: T; label: string }[], current: T, onChange: (v: T) => void, cols = 0) {
+  const group = h("div", { class: cols ? "segmented wrap" : "segmented", role: "radiogroup", "aria-label": label });
+  if (cols) group.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
   for (const opt of options) {
     const b = h("button", { type: "button", role: "radio", class: opt.value === current ? "on" : "", "aria-checked": String(opt.value === current) }, opt.label);
     b.addEventListener("click", () => {
@@ -805,11 +846,25 @@ function segmented<T extends string | number>(label: string, options: { value: T
 function color(label: string, value: string, onInput: (v: string) => void) {
   const id = `f-${newId()}`;
   const input = h("input", { type: "color", id, value });
-  input.addEventListener("input", () => onInput(input.value));
-  return h("div", { class: "field" }, h("div", { class: "field-head" }, h("label", { htmlFor: id }, label)), input);
+  const hex = h("span", { class: "hex" }, value);
+  input.addEventListener("input", () => { hex.textContent = input.value; onInput(input.value); });
+  return h("div", { class: "field inline" }, h("label", { htmlFor: id }, label), h("label", { class: "color-well", htmlFor: id }, input, hex));
 }
-const title = (text: string, spaced = false) => h("h2", { class: spaced ? "panel-title spaced" : "panel-title" }, text);
+function section(heading: string, action: Child, ...children: Child[]) {
+  return h("section", { class: "section" }, h("div", { class: "section-head" }, h("h3", {}, heading), action), ...children);
+}
+const hint = (text: string) => h("p", { class: "hint" }, text);
 const pct = (v: number) => `${Math.round(v * 100)}%`;
+
+/** The inspector's title bar: for a selected item, a way back to the project settings and a delete button. */
+function head(title: string, sub: string, item?: { kind: Kind; remove: string; canRemove?: boolean }) {
+  return h("div", { class: "inspector-head" },
+    item ? h("button", { class: "icon-btn back", type: "button", title: "Back to project settings (Esc)", "aria-label": "Back to project settings", onclick: () => select(null) }, icon("back")) : null,
+    h("div", { class: "head-text" },
+      h("div", { class: "head-title" }, item ? h("span", { class: `chip ${item.kind}` }) : null, title),
+      h("div", { class: "head-sub" }, sub)),
+    item ? h("button", { class: "icon-btn danger", type: "button", title: item.remove, "aria-label": item.remove, onclick: deleteSelected, disabled: item.canRemove === false }, icon("trash")) : null);
+}
 
 /** Edit the selected item in place (no inspector rebuild, so sliders keep focus). */
 function editSelected<T>(kind: Kind, field: string, fn: (item: T) => void, rebuild = false) {
@@ -821,13 +876,15 @@ let pickerRedraw: (() => void) | null = null;
 
 function renderInspector() {
   pickerRedraw = null;
+  const scroll = inspector.scrollTop;
   inspector.replaceChildren();
   if (!S) return;
   const it = selectedItem();
-  if (!it || !selection) return renderProjectPanel();
-  if (selection.kind === "clip") return renderClipPanel();
-  if (selection.kind === "zoom") return renderZoomPanel(it as ZoomRange);
-  return renderTextPanel(it as TextOverlay);
+  if (!it || !selection) renderProjectPanel();
+  else if (selection.kind === "clip") renderClipPanel();
+  else if (selection.kind === "zoom") renderZoomPanel(it as ZoomRange);
+  else renderTextPanel(it as TextOverlay);
+  inspector.scrollTop = scroll;
 }
 
 const BACKGROUNDS: [string, string][] = [
@@ -839,51 +896,56 @@ function renderProjectPanel() {
   const bg = project.background, cur = project.cursor;
   const presets = h("div", { class: "presets", role: "group", "aria-label": "Background presets" },
     ...BACKGROUNDS.map(([a, b]) => {
-      const btn = h("button", { type: "button", "aria-label": `Gradient ${a} to ${b}`, class: bg.colors[0] === a && bg.colors[1] === b ? "on" : "" });
+      const on = bg.colors[0] === a && bg.colors[1] === b;
+      const btn = h("button", { type: "button", "aria-label": `Gradient ${a} to ${b}`, "aria-pressed": String(on), class: on ? "on" : "" });
       btn.style.background = `linear-gradient(135deg, ${a}, ${b})`;
       btn.addEventListener("click", () => edit(p => { p.background.colors = [a, b]; p.background.enabled = true; }));
       return btn;
     }));
   const setBg = (field: string, fn: (b: EditProject["background"]) => void) => edit(p => fn(p.background), { key: `bg:${field}`, inspector: false });
   const setCur = (field: string, fn: (c: EditProject["cursor"]) => void) => edit(p => fn(p.cursor), { key: `cur:${field}`, inspector: false });
+  const positionedMarks = positioned(S.marks).length;
 
   inspector.append(
-    title("Background"),
-    toggle("Show background", bg.enabled, v => edit(p => { p.background.enabled = v; })),
-    ...(bg.enabled ? [
-      presets,
-      h("div", { class: "row" },
+    head("Project", "Select a clip, zoom or text in the timeline to edit it."),
+
+    section("Background", switchInput("Show background", bg.enabled, v => edit(p => { p.background.enabled = v; })),
+      ...(bg.enabled ? [
+        presets,
         color("From", bg.colors[0], v => setBg("c0", b => { b.colors[0] = v; })),
-        color("To", bg.colors[1], v => setBg("c1", b => { b.colors[1] = v; }))),
-      slider("Angle", bg.angle, { min: 0, max: 359, step: 1, format: v => `${v}°` }, v => setBg("angle", b => { b.angle = v; })),
-      slider("Padding", bg.padding, { min: 0, max: 0.2, step: 0.005, format: pct }, v => setBg("padding", b => { b.padding = v; })),
-      slider("Corner radius", bg.radius, { min: 0, max: 80, step: 1, format: v => `${v}px` }, v => setBg("radius", b => { b.radius = v; })),
-      slider("Shadow", bg.shadow, { min: 0, max: 1, step: 0.05, format: pct }, v => setBg("shadow", b => { b.shadow = v; })),
-    ] : []),
+        color("To", bg.colors[1], v => setBg("c1", b => { b.colors[1] = v; })),
+        slider("Angle", bg.angle, { min: 0, max: 359, step: 1, format: v => `${v}°` }, v => setBg("angle", b => { b.angle = v; })),
+        slider("Padding", bg.padding, { min: 0, max: 0.2, step: 0.005, format: pct }, v => setBg("padding", b => { b.padding = v; })),
+        slider("Corner radius", bg.radius, { min: 0, max: 80, step: 1, format: v => `${v}px` }, v => setBg("radius", b => { b.radius = v; })),
+        slider("Shadow", bg.shadow, { min: 0, max: 1, step: 0.05, format: pct }, v => setBg("shadow", b => { b.shadow = v; })),
+      ] : [])),
 
-    title("Pointer", true),
-    ...(S.marks.length ? [] : [h("p", { class: "stat" }, "This recording has no marks, so there's no pointer to draw.")]),
-    toggle("Show pointer", cur.visible, v => edit(p => { p.cursor.visible = v; })),
-    slider("Size", cur.size, { min: 0.5, max: 4, step: 0.1, format: v => `${v.toFixed(1)}×` }, v => setCur("size", c => { c.size = v; })),
-    toggle("Click rings", cur.clickRings, v => edit(p => { p.cursor.clickRings = v; }, { inspector: false })),
-    segmented<Smoothing>("Movement", [
-      { value: "off", label: "Jump" }, { value: "fast", label: "Quick" }, { value: "default", label: "Smooth" }, { value: "slow", label: "Slow" },
-    ], cur.smoothing, v => edit(p => { p.cursor.smoothing = v; }, { inspector: false })),
-    toggle("Tilt while moving", cur.tilt, v => edit(p => { p.cursor.tilt = v; }, { inspector: false })),
+    section("Pointer", S.marks.length ? switchInput("Show pointer", cur.visible, v => edit(p => { p.cursor.visible = v; })) : null,
+      ...(S.marks.length ? [
+        slider("Size", cur.size, { min: 0.5, max: 4, step: 0.1, format: v => `${v.toFixed(1)}×` }, v => setCur("size", c => { c.size = v; })),
+        segmented<Smoothing>("Movement", [
+          { value: "off", label: "Jump" }, { value: "fast", label: "Quick" }, { value: "default", label: "Smooth" }, { value: "slow", label: "Slow" },
+        ], cur.smoothing, v => edit(p => { p.cursor.smoothing = v; }, { inspector: false })),
+        toggle("Click rings", cur.clickRings, v => edit(p => { p.cursor.clickRings = v; }, { inspector: false })),
+        toggle("Tilt while moving", cur.tilt, v => edit(p => { p.cursor.tilt = v; }, { inspector: false })),
+        toggle("Motion blur in exports", cur.blur, v => edit(p => { p.cursor.blur = v; }, { inspector: false })),
+      ] : [hint("This recording has no marks, so there's no pointer to draw.")])),
 
-    title("Zooms", true),
-    h("p", { class: "stat" }, `${project.zooms.length} zoom${project.zooms.length === 1 ? "" : "s"} · ${positioned(S.marks).length} positioned marks`),
-    segmented<CameraStyle>("Animation", [
-      { value: "slow", label: "Slow" }, { value: "mellow", label: "Mellow" }, { value: "quick", label: "Quick" }, { value: "rapid", label: "Rapid" },
-    ], project.camera.style, v => edit(p => { p.camera.style = v; }, { inspector: false })),
-    h("div", { class: "actions" },
-      h("button", { class: "secondary", type: "button", onclick: replanZooms, disabled: !positioned(S.marks).length }, "Rebuild zooms from clicks")),
+    section("Camera", null,
+      segmented<CameraStyle>("Zoom animation", [
+        { value: "studio", label: "Studio" }, { value: "quick", label: "Quick" }, { value: "mellow", label: "Mellow" }, { value: "slow", label: "Slow" }, { value: "rapid", label: "Rapid" },
+      ], project.camera.style, v => edit(p => { p.camera.style = v; }, { inspector: false })),
+      toggle("Camera motion blur in exports", project.camera.blur > 0, v => edit(p => { p.camera.blur = v ? 0.5 : 0; }, { inspector: false })),
+      h("p", { class: "stat" }, `${project.zooms.length} zoom${project.zooms.length === 1 ? "" : "s"} · ${positionedMarks} click${positionedMarks === 1 ? "" : "s"} and keystrokes to follow`),
+      h("div", { class: "actions" },
+        h("button", { class: "secondary", type: "button", onclick: replanZooms, disabled: !positionedMarks }, icon("wand"), "Rebuild zooms from clicks"))),
 
-    title("Shortcuts", true),
-    h("div", { class: "kbd-list" },
-      ...([["Space", "Play / pause"], ["← →", "Step a frame (⇧ for 1 s)"], ["S", "Split clip at playhead"], ["Z", "Add zoom"],
-        ["T", "Add text"], ["⌫", "Delete selected"], ["⌘Z", "Undo (⇧ to redo)"], ["Esc", "Clear selection"]] as const)
-        .flatMap(([k, d]) => [h("kbd", {}, k), h("span", {}, d)])),
+    h("details", { class: "section" },
+      h("summary", {}, "Keyboard shortcuts", icon("chevron")),
+      h("div", { class: "kbd-list" },
+        ...([["Space", "Play or pause"], ["← →", "Step a frame (⇧ for a second)"], ["S", "Split clip at playhead"], ["Z", "Add a zoom"],
+          ["T", "Add text"], ["⌫", "Delete selected"], ["⌘Z", "Undo (⇧ to redo)"], ["Esc", "Back to project settings"]] as const)
+          .flatMap(([k, d]) => [h("kbd", {}, k), h("span", {}, d)]))),
   );
 }
 
@@ -898,33 +960,31 @@ function renderClipPanel() {
   const i = project.clips.findIndex(c => c.id === selection!.id);
   const c = project.clips[i];
   inspector.append(
-    title(`Clip ${i + 1} of ${project.clips.length}`),
-    h("p", { class: "stat" }, `From ${fmt(c.start)} to ${fmt(c.end)} of the recording`),
-    h("p", { class: "stat" }, `Plays for ${fmt((c.end - c.start) / c.speed)}`),
-    segmented("Speed", LIMITS.speeds.map(s => ({ value: s, label: `${s}×` })), c.speed,
-      v => editSelected<typeof c>("clip", "speed", x => { x.speed = v; }, true)),
-    toggle("Hide pointer in this clip", c.hideCursor, v => editSelected<typeof c>("clip", "hide", x => { x.hideCursor = v; })),
-    h("p", { class: "hint" }, "Drag a clip's edges to trim it. Delete a clip to cut that part out; drag a neighbour's edge to bring it back."),
-    h("div", { class: "actions" },
-      h("button", { class: "secondary", type: "button", onclick: splitAtPlayhead }, "Split at playhead"),
-      h("button", { class: "secondary danger", type: "button", onclick: deleteSelected, disabled: project.clips.length === 1 }, "Cut this clip")),
+    head(`Clip ${i + 1} of ${project.clips.length}`, `${fmt(c.start)} – ${fmt(c.end)} of the recording`,
+      { kind: "clip", remove: "Cut this clip out", canRemove: project.clips.length > 1 }),
+    section("Playback", h("span", { class: "head-sub" }, `plays for ${fmt((c.end - c.start) / c.speed)}`),
+      segmented("Speed", LIMITS.speeds.map(s => ({ value: s, label: `${s}×` })), c.speed,
+        v => editSelected<typeof c>("clip", "speed", x => { x.speed = v; }, true), 4),
+      toggle("Hide the pointer", c.hideCursor, v => editSelected<typeof c>("clip", "hide", x => { x.hideCursor = v; }))),
+    section("Trim", null,
+      hint("Drag a clip's edges in the timeline to trim it. Cut a clip to remove that part; drag a neighbour's edge to bring it back."),
+      h("div", { class: "actions" }, h("button", { class: "secondary", type: "button", onclick: splitAtPlayhead }, icon("split"), "Split at playhead"))),
   );
 }
 
 function renderZoomPanel(z: ZoomRange) {
   const set = (field: string, fn: (x: ZoomRange) => void, rebuild = false) => editSelected<ZoomRange>("zoom", field, fn, rebuild);
   inspector.append(
-    title("Zoom"),
-    h("p", { class: "stat" }, `${fmt(z.start)} – ${fmt(z.end)} of the recording`),
-    toggle("Enabled", !z.disabled, v => set("disabled", x => { x.disabled = !v; }, true)),
-    slider("Zoom level", z.zoom, { min: 1.1, max: 6, step: 0.1, format: v => `${v.toFixed(1)}×` }, v => set("zoom", x => { x.zoom = Math.round(v * 10) / 10; })),
-    segmented("Focus", [{ value: "auto", label: "Follow clicks" }, { value: "manual", label: "Fixed point" }], z.mode,
-      v => set("mode", x => { x.mode = v as ZoomRange["mode"]; if (v === "manual" && !x.target) x.target = { x: 0.5, y: 0.5 }; }, true)),
-    z.mode === "manual" ? zoomPicker(z) : h("p", { class: "hint" }, "The camera moves to each click or keystroke inside this zoom."),
-    slider("Edge snapping", z.snap, { min: 0, max: 0.45, step: 0.01, format: pct, hint: "Higher values push the view against the screen edges sooner." },
-      v => set("snap", x => { x.snap = v; })),
-    toggle("Cut in and out instead of animating", z.instant, v => set("instant", x => { x.instant = v; })),
-    h("div", { class: "actions" }, h("button", { class: "secondary danger", type: "button", onclick: deleteSelected }, "Delete zoom")),
+    head(`Zoom ${z.zoom.toFixed(1)}×`, `${fmt(z.start)} – ${fmt(z.end)} of the recording`, { kind: "zoom", remove: "Delete zoom" }),
+    section("Zoom", switchInput("Zoom enabled", !z.disabled, v => set("disabled", x => { x.disabled = !v; }, true)),
+      slider("Level", z.zoom, { min: 1.1, max: 6, step: 0.1, format: v => `${v.toFixed(1)}×` }, v => set("zoom", x => { x.zoom = Math.round(v * 10) / 10; })),
+      toggle("Cut in and out instead of animating", z.instant, v => set("instant", x => { x.instant = v; }))),
+    section("Focus", null,
+      segmented("Look at", [{ value: "auto", label: "Follow clicks" }, { value: "manual", label: "Fixed point" }], z.mode,
+        v => set("mode", x => { x.mode = v as ZoomRange["mode"]; if (v === "manual" && !x.target) x.target = { x: 0.5, y: 0.5 }; }, true)),
+      z.mode === "manual" ? zoomPicker(z) : hint("The camera moves to each click or keystroke inside this zoom, and arrives just before it."),
+      slider("Edge snapping", z.snap, { min: 0, max: 0.45, step: 0.01, format: pct, hint: "Higher values hold the view against the screen edges sooner." },
+        v => set("snap", x => { x.snap = v; }))),
   );
 }
 
@@ -949,17 +1009,20 @@ function zoomPicker(z: ZoomRange) {
     const vw = cv.width / cur.zoom, vh = cv.height / cur.zoom;
     const left = panFromPoint(cx, cur.zoom, cur.snap) * (cv.width - vw);
     const top = panFromPoint(cy, cur.zoom, cur.snap) * (cv.height - vh);
-    g.fillStyle = "rgba(0,0,0,0.5)";
+    g.fillStyle = "rgba(0,0,0,0.55)";
     g.fillRect(0, 0, cv.width, top);
     g.fillRect(0, top + vh, cv.width, cv.height - top - vh);
     g.fillRect(0, top, left, vh);
     g.fillRect(left + vw, top, cv.width - left - vw, vh);
-    g.strokeStyle = "#e5a23b";
+    g.strokeStyle = "#a091ff";
     g.lineWidth = 3;
-    g.strokeRect(left, top, vw, vh);
     g.beginPath();
-    g.arc(cx * cv.width, cy * cv.height, 7, 0, Math.PI * 2);
+    g.roundRect(left, top, vw, vh, 6);
     g.stroke();
+    g.fillStyle = "#a091ff";
+    g.beginPath();
+    g.arc(cx * cv.width, cy * cv.height, 6, 0, Math.PI * 2);
+    g.fill();
   };
   cv.addEventListener("click", e => {
     const c = contentRect(project);
@@ -971,37 +1034,38 @@ function zoomPicker(z: ZoomRange) {
   });
   pickerRedraw = redraw;
   requestAnimationFrame(redraw);
-  return h("div", { class: "field" }, h("div", { class: "field-head" }, h("span", { class: "label" }, "Look at"), h("span", { class: "value" }, "click the frame")), cv);
+  return h("div", { class: "field" }, cv, h("div", { class: "hint" }, "Click the frame to choose where the zoom looks."));
 }
 
 function renderTextPanel(o: TextOverlay) {
   const H = project.video.height;
   const set = (field: string, fn: (x: TextOverlay) => void, rebuild = false) => editSelected<TextOverlay>("text", field, fn, rebuild);
-  const area = h("textarea", { "aria-label": "Text", value: o.text, rows: 3 });
+  const area = h("textarea", { "aria-label": "Text", value: o.text, rows: 3, placeholder: "Type something…" });
   area.addEventListener("input", () => set("text", x => { x.text = area.value; }));
   area.addEventListener("blur", () => renderTimeline());
   const font = h("select", { id: "f-font" },
     ...Object.entries(FONTS).map(([k, f]) => h("option", { value: k, selected: k === o.font }, f.label)));
   font.addEventListener("change", () => set("font", x => { x.font = font.value as FontKey; }));
+  const span = overlayOutSpan(map, o);
 
   inspector.append(
-    title("Text"),
-    h("div", { class: "field" }, area),
-    h("div", { class: "field" }, h("div", { class: "field-head" }, h("label", { htmlFor: "f-font" }, "Font")), font),
-    toggle("Bold", o.bold, v => set("bold", x => { x.bold = v; })),
-    slider("Size", o.size, { min: 0.015, max: 0.2, step: 0.005, format: v => `${Math.round(v * H)}px` }, v => set("size", x => { x.size = v; })),
-    slider("Wrap width", o.width, { min: 0.1, max: 1, step: 0.01, format: pct }, v => set("width", x => { x.width = v; })),
-    segmented("Align", [{ value: "left", label: "Left" }, { value: "center", label: "Centre" }, { value: "right", label: "Right" }], o.align,
-      v => set("align", x => { x.align = v as TextOverlay["align"]; })),
-    h("div", { class: "row" },
+    head("Text", `${fmt(span.start)} – ${fmt(span.end)} in the video`, { kind: "text", remove: "Delete text" }),
+    section("Content", null,
+      h("div", { class: "field" }, area),
+      h("div", { class: "field" }, h("div", { class: "field-head" }, h("label", { htmlFor: "f-font" }, "Font")), font),
+      slider("Size", o.size, { min: 0.015, max: 0.2, step: 0.005, format: v => `${Math.round(v * H)}px` }, v => set("size", x => { x.size = v; })),
+      segmented("Align", [{ value: "left", label: "Left" }, { value: "center", label: "Centre" }, { value: "right", label: "Right" }], o.align,
+        v => set("align", x => { x.align = v as TextOverlay["align"]; })),
+      toggle("Bold", o.bold, v => set("bold", x => { x.bold = v; }))),
+    section("Style", null,
       color("Text colour", o.color, v => set("color", x => { x.color = v; })),
-      color("Box colour", o.box, v => set("box", x => { x.box = v; }))),
-    slider("Box opacity", o.boxOpacity, { min: 0, max: 1, step: 0.05, format: v => (v === 0 ? "no box" : pct(v)) }, v => set("boxOpacity", x => { x.boxOpacity = v; })),
-    slider("Fade", o.fadeMs, { min: 0, max: 1500, step: 50, format: v => (v ? `${v} ms` : "none") }, v => set("fade", x => { x.fadeMs = v; })),
-    title("Position", true),
-    slider("Across", o.x, { min: 0, max: 1, step: 0.005, format: pct }, v => set("x", x => { x.x = v; })),
-    slider("Down", o.y, { min: 0, max: 1, step: 0.005, format: pct, hint: "Or drag the text in the preview." }, v => set("y", x => { x.y = v; })),
-    h("div", { class: "actions" }, h("button", { class: "secondary danger", type: "button", onclick: deleteSelected }, "Delete text")),
+      color("Box colour", o.box, v => set("box", x => { x.box = v; })),
+      slider("Box opacity", o.boxOpacity, { min: 0, max: 1, step: 0.05, format: v => (v === 0 ? "No box" : pct(v)) }, v => set("boxOpacity", x => { x.boxOpacity = v; })),
+      slider("Wrap width", o.width, { min: 0.1, max: 1, step: 0.01, format: pct }, v => set("width", x => { x.width = v; })),
+      slider("Fade", o.fadeMs, { min: 0, max: 1500, step: 50, format: v => (v ? `${v} ms` : "None") }, v => set("fade", x => { x.fadeMs = v; }))),
+    section("Position", null,
+      slider("Across", o.x, { min: 0, max: 1, step: 0.005, format: pct }, v => set("x", x => { x.x = v; })),
+      slider("Down", o.y, { min: 0, max: 1, step: 0.005, format: pct, hint: "Or drag the text in the preview." }, v => set("y", x => { x.y = v; }))),
   );
 }
 
@@ -1070,6 +1134,7 @@ document.addEventListener("keydown", e => {
 // --- Start ------------------------------------------------------------------------------------------
 
 $("play").addEventListener("click", togglePlay);
+updatePlayButton();
 $("to-start").addEventListener("click", () => { if (playing) pause(); setPlayhead(0); });
 $("undo").addEventListener("click", undo);
 $("redo").addEventListener("click", redo);
@@ -1092,6 +1157,7 @@ async function start() {
   document.title = `${S.name} · Editor`;
   $("file-name").textContent = S.name;
   $("file-name").title = S.file;
+  $("file-meta").textContent = `${S.video.width}×${S.video.height} · ${Math.round(S.video.fps)} fps`;
   $("time-total").textContent = fmt(map.duration);
   if (S.notes.length) { const n = $("notes"); n.hidden = false; n.textContent = S.notes.join(" "); }
   video.src = `/video?t=${token}`;

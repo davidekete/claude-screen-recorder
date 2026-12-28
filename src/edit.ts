@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { renderProject, probeVideo, type VideoInfo } from "./render.js";
 import { planZooms, readPlan, ZOOM, type Mark } from "./zooms.js";
-import { defaultProject, normalizeProject, type CameraSettings, type CursorSettings, type EditProject } from "./project.js";
+import { defaultProject, normalizeProject, trimIdle, type CameraSettings, type CursorSettings, type EditProject } from "./project.js";
 
 export const pathsFor = (file: string) => {
   const stem = file.replace(/\.mp4$/i, "");
@@ -64,7 +64,7 @@ export type Session = {
 };
 
 /** Load (or create) everything needed to edit or render a recording. */
-export async function loadSession(ffmpeg: string, file: string, opts: { zoom?: number; replan?: boolean } = {}): Promise<Session> {
+export async function loadSession(ffmpeg: string, file: string, opts: { zoom?: number; replan?: boolean; trimIdle?: boolean } = {}): Promise<Session> {
   const paths = pathsFor(file);
   const [video, marksFile, source] = await Promise.all([probeVideo(ffmpeg, file), readMarks(file), fingerprint(file)]);
   const marks = marksFile?.marks ?? [];
@@ -94,6 +94,10 @@ export async function loadSession(ffmpeg: string, file: string, opts: { zoom?: n
   }
   if (opts.replan) {
     project.zooms = plan();
+    changed = true;
+  }
+  if (opts.trimIdle) {
+    project.clips = trimIdle(marks, project.zooms, video.durationMs, marksFile?.scale ?? 2, project.camera?.style);
     changed = true;
   }
   project.video = { width: video.width, height: video.height };
@@ -147,6 +151,8 @@ export type RenderOptions = {
   output?: string;
   zoom?: number;
   replan?: boolean;
+  trimIdle?: boolean;                 // replace the clips with ones that skip the waits between actions
+  height?: number;                    // output height in pixels; default: the recording's own size
   cursor?: Partial<CursorSettings>;   // overrides saved into the edit before rendering
   camera?: Partial<CameraSettings>;   // zoom animation style override, saved the same way
   session?: Session;                  // optional pre-loaded session to avoid re-probing
@@ -212,6 +218,7 @@ export async function renderFile(ffmpeg: string, file: string, opts: RenderOptio
     pointScale: session.pointScale,
     assetsDir: pathsFor(file).assets,
     video: session.video,
+    height: opts.height,
     onProgress: (frame, total) => {
       if (job) { job.frame = frame; job.total = total; }
       opts.onProgress?.(frame, total);

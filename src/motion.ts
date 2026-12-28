@@ -5,9 +5,9 @@
 // Coordinates are "composition" pixels: the output frame at 1×, with the recording inside its padding.
 // The camera shows the rectangle (left, top, W/scale, H/scale) of the composition.
 
-import { Spring, EasedSpring, CAMERA_STYLES, DEFAULT_CAMERA_STYLE, PRESS_DOWN_SPRING, PRESS_UP_SPRING, type SpringConfig } from "./spring.js";
-import { CameraPlanner, CURSOR, isPressedAt, panFromPoint, positioned, pressStrokes, type Mark, type ZoomRange } from "./zooms.js";
-import { CursorPath, tiltFor, type Pace } from "./cursor.js";
+import { Spring, EasedSpring, CAMERA_STYLES, DEFAULT_CAMERA_STYLE, PRESS_DOWN_SPRING, PRESS_UP_SPRING, settleMs, type SpringConfig } from "./spring.js";
+import { CameraPlanner, CURSOR, isPressedAt, panFromPoint, positioned, pressStrokes, type CursorShape, type Mark, type ZoomRange } from "./zooms.js";
+import { CursorPath, idleDrift, tiltFor, type Pace } from "./cursor.js";
 import { TimeMap, contentRect, rgb, type EditProject, type Smoothing } from "./project.js";
 
 export type FrameState = {
@@ -18,9 +18,10 @@ export type FrameState = {
   // tip position; scale = composition px per point (already shrunk by a press); press = how far the
   // mouse button is down, 0..1, which also tucks the pointer's shadow in (see cursorShadow)
   // angle = degrees clockwise around the tip, the lean while moving (0 at rest)
-  cursor: { x: number; y: number; scale: number; press: number; angle: number } | null;
+  cursor: { x: number; y: number; scale: number; press: number; angle: number; shape: CursorShape } | null;
   rings: { x: number; y: number; radius: number; thickness: number; opacity: number }[];
   overlays: { index: number; alpha: number }[];      // index into project.overlays
+  cut: boolean;                                      // the camera or pointer jumped here instead of moving
 };
 export type Track = { fps: number; frames: FrameState[]; map: TimeMap };
 
@@ -29,16 +30,6 @@ const PACE: Record<Smoothing, Pace> = { off: null, fast: 0.75, default: 1, slow:
 // The lean follows the motion through a soft spring, so it trails a little, like chasing the mouse.
 const TILT_SPRING: SpringConfig = { stiffness: 300, damping: 30, mass: 1 };
 
-/** A polygon in points rotated clockwise by `deg` around the tip (0, 0). Shared by renderer and preview. */
-export function rotatePolygon(poly: [number, number][], deg: number): [number, number][] {
-  if (!deg) return poly;
-  const a = (deg * Math.PI) / 180, c = Math.cos(a), s = Math.sin(a);
-  return poly.map(([x, y]) => [x * c - y * s, x * s + y * c]);
-}
-
-// Look shared by renderer and preview. Arrow pointer in points, tip at (0, 0).
-export const ARROW_OUTLINE: [number, number][] = [[0, 0], [0, 17], [4, 13.2], [6.8, 19.6], [9.6, 18.4], [6.9, 12.2], [12.2, 12.2]];
-export const ARROW_FILL: [number, number][] = [[1.2, 2.9], [1.2, 14.2], [4.3, 11.2], [7.4, 18.1], [8.2, 17.7], [5.1, 10.9], [9.3, 10.9]];
 export const RING_COLOR = "#3b82f6";
 export const RING_MS = 450;
 
@@ -98,12 +89,21 @@ export function computeTrack(project: EditProject, marksIn: Mark[], fps: number,
   const marks = positioned(marksIn);
   const pace = project.cursor.smoothing in PACE ? PACE[project.cursor.smoothing] : 1;  // null (Jump) is meaningful: no `??`
   const path = new CursorPath(marks, pointScale, pace);
-  // Pans start as the pointer sets off for the next group, so it never leaves the zoomed view.
-  const camera = new CameraPlanner(project.zooms, marks, W, H, m => path.setOff(m));
-  const toComp = (x: number, y: number) => ({ x: content.x + x * content.f, y: content.y + y * content.f });
-
   // Camera: eased springs, so zooms and pans start gently and land softly (see CAMERA_STYLES).
   const cameraStyle = CAMERA_STYLES[project.camera?.style ?? DEFAULT_CAMERA_STYLE] ?? CAMERA_STYLES[DEFAULT_CAMERA_STYLE];
+  // Zooms and pans start early enough to have settled before the click they're for. Worked out in output
+  // time, so a sped-up clip still gives the camera its full settle time on screen.
+  const settle = settleMs(cameraStyle);
+  const preroll = (t: number) => {
+    // Not back across a cut: the camera snaps at a cut, so a zoom started before one would jump there.
+    let i = map.clipIndexAtSrc(t);
+    if (i < 0) return t;
+    while (i > 0 && project.clips[i - 1].end === project.clips[i].start) i--;
+    return Math.max(project.clips[i].start, map.outToSrc(Math.max(0, map.srcToOut(t) - settle)));
+  };
+  // Pans start as the pointer sets off for the next group (or earlier, see preroll), so it never leaves the view.
+  const camera = new CameraPlanner(project.zooms, marks, W, H, m => path.setOff(m), preroll);
+  const toComp = (x: number, y: number) => ({ x: content.x + x * content.f, y: content.y + y * content.f });
   const scale = new EasedSpring(1, cameraStyle, 0.0005);
   const panX = new EasedSpring(0.5, cameraStyle, 0.2 / W);
   const panY = new EasedSpring(0.5, cameraStyle, 0.2 / H);
@@ -111,6 +111,8 @@ export function computeTrack(project: EditProject, marksIn: Mark[], fps: number,
   const tilt = new Spring(0, TILT_SPRING, 0.01);
   const press = new Spring(0, PRESS_DOWN_SPRING, 0.001);  // 0 = button up, 1 = down
   const overlaySpans = project.overlays.map(o => overlayOutSpan(map, o));
+  const busySrc = path.busyTimes();
+  const busyOut = busySrc?.map(([a, b]): [number, number] => [map.srcToOut(a), map.srcToOut(b)]).sort((a, b) => a[0] - b[0]);
 
   const frameMs = 1000 / fps;
   const count = Math.max(1, Math.round((map.duration / 1000) * fps));
@@ -136,6 +138,9 @@ export function computeTrack(project: EditProject, marksIn: Mark[], fps: number,
       wantScale = focus.zoom.zoom;
     }
     const instantTransition = curZoom !== prevZoom && (!!curZoom?.instant || !!prevZoom?.instant);
+    // At 1x the pan has no effect on the picture, so set it now: the zoom then grows around one fixed point,
+    // as Screen Studio's does, instead of sliding sideways while it grows.
+    if (scale.value <= 1.0005) { panX.snap(held.x); panY.snap(held.y); }
     if (n === 0 || hardCut || instantTransition) {
       scale.snap(wantScale); panX.snap(held.x); panY.snap(held.y);
     } else {
@@ -147,15 +152,17 @@ export function computeTrack(project: EditProject, marksIn: Mark[], fps: number,
     const py = clamp(panY.value, 0, 1);
     const state: FrameState = {
       src, scale: s, left: px * W * (1 - 1 / s), top: py * H * (1 - 1 / s),
-      cursor: null, rings: [], overlays: [],
+      cursor: null, rings: [], overlays: [], cut: n === 0 || hardCut || instantTransition,
     };
 
     // Cursor: always simulated so it stays continuous, drawn only where it's visible.
     if (marks.length) {
       // The path is planned ahead from the marks, so across a cut the pointer is simply where it should be.
-      const { x, y } = path.at(src);
+      const planned = path.at(src), drift = busyOut ? idleDrift(out, busyOut) : { x: 0, y: 0 };
+      const x = planned.x + drift.x * pointScale, y = planned.y + drift.y * pointScale;
+      const shape = path.shapeAt(src);
       const pressAim = isPressedAt(marks, src) ? 1 : 0;
-      const tiltAim = project.cursor.tilt && pace !== null ? tiltFor(path.velocity(src).x) : 0;
+      const tiltAim = project.cursor.tilt && pace !== null && shape !== "text" ? tiltFor(path.velocity(src).x) : 0;
       let k: number, angle: number;
       if (hardCut) {
         press.snap(pressAim); tilt.snap(tiltAim);
@@ -168,7 +175,7 @@ export function computeTrack(project: EditProject, marksIn: Mark[], fps: number,
       if (project.cursor.visible && !clip.hideCursor) {
         const c = toComp(x, y);
         const squash = 1 - (1 - CURSOR.pressScale) * k;  // k dips below 0 on release: a small pop past full size
-        state.cursor = { x: c.x, y: c.y, scale: pointScale * project.cursor.size * content.f * squash, press: clamp(k, 0, 1), angle };
+        state.cursor = { x: c.x, y: c.y, scale: pointScale * project.cursor.size * content.f * squash, press: clamp(k, 0, 1), angle, shape };
         if (project.cursor.clickRings) {
           // One ring per press, starting as the button goes down.
           for (const m of marks) for (const [down] of pressStrokes(m)) {
@@ -196,4 +203,39 @@ export function computeTrack(project: EditProject, marksIn: Mark[], fps: number,
     frames[n] = state;
   }
   return { fps, frames, map };
+}
+
+/** One moment inside a frame's exposure: the camera, and where the pointer is. */
+export type Exposure = { scale: number; left: number; top: number; cursor: { x: number; y: number } | null };
+
+/**
+ * Motion blur, as a camera shutter makes it: the moments to average for frame n. `shutter` is how much of the
+ * frame's movement is smeared; 0.5 (a 180 degree shutter) is what Screen Studio exports measure. Few moments for
+ * slow moves, many for fast ones, so the smear never breaks up into ghosts. Null when nothing visibly moves.
+ */
+export function exposures(track: Track, n: number, shutter: number, W: number, H: number): Exposure[] | null {
+  const b = track.frames[n], a = track.frames[n - 1];
+  if (shutter <= 0 || !a || b.cut) return null;
+  const at = (u: number): Exposure => ({
+    scale: a.scale * (b.scale / a.scale) ** u,
+    left: a.left + (b.left - a.left) * u,
+    top: a.top + (b.top - a.top) * u,
+    cursor: a.cursor && b.cursor ? { x: a.cursor.x + (b.cursor.x - a.cursor.x) * u, y: a.cursor.y + (b.cursor.y - a.cursor.y) * u } : b.cursor,
+  });
+  const onScreen = (e: Exposure, x: number, y: number) => [(x - e.left) * e.scale, (y - e.top) * e.scale];
+  let travel = 0;
+  // How far the corners of the view move, and the pointer.
+  for (const [x, y] of [[b.left, b.top], [b.left + W / b.scale, b.top], [b.left, b.top + H / b.scale], [b.left + W / b.scale, b.top + H / b.scale]]) {
+    const p = onScreen(a, x, y), q = onScreen(b, x, y);
+    travel = Math.max(travel, Math.hypot(p[0] - q[0], p[1] - q[1]));
+  }
+  if (a.cursor && b.cursor) {
+    const p = onScreen(a, a.cursor.x, a.cursor.y), q = onScreen(b, b.cursor.x, b.cursor.y);
+    travel = Math.max(travel, Math.hypot(p[0] - q[0], p[1] - q[1]));
+  }
+  travel *= shutter;
+  if (travel < 1) return null;
+  const count = clamp(Math.ceil(travel / 5), 3, 32);
+  // Centred on the frame, so blurred and sharp frames line up.
+  return Array.from({ length: count }, (_, i) => at(1 + shutter * ((i + 0.5) / count - 0.5)));
 }

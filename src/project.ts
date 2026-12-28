@@ -4,8 +4,9 @@
 // All times are in source milliseconds (time in the original recording). Clips say which parts of the
 // recording are kept and how fast they play; TimeMap converts between source time and output time.
 
-import { ZOOM, type ZoomRange } from "./zooms.js";
-import { CAMERA_STYLE_NAMES, DEFAULT_CAMERA_STYLE, type CameraStyle } from "./spring.js";
+import { CameraPlanner, ZOOM, arrivalFor, positioned, type Mark, type ZoomRange } from "./zooms.js";
+import { CursorPath } from "./cursor.js";
+import { CAMERA_STYLES, CAMERA_STYLE_NAMES, DEFAULT_CAMERA_STYLE, settleMs, type CameraStyle } from "./spring.js";
 
 export type Clip = { id: string; start: number; end: number; speed: number; hideCursor: boolean };
 
@@ -46,10 +47,11 @@ export type Background = {
 
 export type Smoothing = "off" | "fast" | "default" | "slow";
 export type { CameraStyle } from "./spring.js";
-/** Zoom animation style (Screen Studio's Slow, Mellow, Quick, Rapid). */
-export type CameraSettings = { style: CameraStyle };
+/** Zoom animation style, and motion blur: the share of each frame's movement that is smeared (0 = off, 0.5 = Screen Studio). */
+export type CameraSettings = { style: CameraStyle; blur: number };
 // tilt: lean the pointer while it moves, like Screen Studio's "Rotate cursor while moving".
-export type CursorSettings = { visible: boolean; size: number; clickRings: boolean; smoothing: Smoothing; tilt: boolean };
+// blur: smear the pointer as it moves in exports, separately from the camera's motion blur.
+export type CursorSettings = { visible: boolean; size: number; clickRings: boolean; smoothing: Smoothing; tilt: boolean; blur: boolean };
 
 export type EditProject = {
   version: 2;
@@ -77,8 +79,11 @@ const hex = (v: unknown, fallback: string) => (typeof v === "string" && /^#[0-9a
 export const DEFAULT_BACKGROUND: Background = {
   enabled: false, colors: ["#1e3a5f", "#d97757"], angle: 35, padding: 0.06, radius: 18, shadow: 0.6,
 };
-export const DEFAULT_CURSOR: CursorSettings = { visible: true, size: 1.5, clickRings: true, smoothing: "default", tilt: true };
-export const DEFAULT_CAMERA: CameraSettings = { style: DEFAULT_CAMERA_STYLE };
+export const DEFAULT_CURSOR: CursorSettings = { visible: true, size: 1.5, clickRings: true, smoothing: "default", tilt: true, blur: true };
+// What edits saved before these settings existed get, so they keep looking the way they did...
+export const DEFAULT_CAMERA: CameraSettings = { style: DEFAULT_CAMERA_STYLE, blur: 0 };
+// ...and what new edits start with: matched to a Screen Studio export.
+export const NEW_CAMERA: CameraSettings = { style: "studio", blur: 0.5 };
 
 export function newOverlay(start: number, end: number): TextOverlay {
   return {
@@ -95,8 +100,8 @@ export function defaultProject(video: { width: number; height: number }, duratio
     zooms: zooms.map(z => ({ ...z, id: z.id ?? newId() })),
     overlays: [],
     background: { ...DEFAULT_BACKGROUND, colors: [...DEFAULT_BACKGROUND.colors] },
-    cursor: { ...DEFAULT_CURSOR },
-    camera: { ...DEFAULT_CAMERA },
+    cursor: { ...DEFAULT_CURSOR, clickRings: false },
+    camera: { ...NEW_CAMERA },
   };
 }
 
@@ -183,9 +188,10 @@ export function normalizeProject(json: unknown, durationMs: number): EditProject
     clickRings: c.clickRings !== false,
     smoothing: (["off", "fast", "default", "slow"] as const).includes(c.smoothing as Smoothing) ? c.smoothing as Smoothing : "default",
     tilt: c.tilt !== false,
+    blur: c.blur !== false,
   };
   const style = p.camera?.style;
-  const camera: CameraSettings = { style: CAMERA_STYLE_NAMES.includes(style as CameraStyle) ? style as CameraStyle : DEFAULT_CAMERA.style };
+  const camera: CameraSettings = { style: CAMERA_STYLE_NAMES.includes(style as CameraStyle) ? style as CameraStyle : DEFAULT_CAMERA.style, blur: clamp(num(p.camera?.blur, DEFAULT_CAMERA.blur), 0, 1) };
   return { version: 2, video, clips, zooms, overlays, background, cursor, camera };
 }
 
@@ -241,4 +247,59 @@ export function contentRect(project: EditProject) {
 export function rgb(hexColor: string): [number, number, number] {
   const n = parseInt(hexColor.slice(1), 16);
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+/** How much to keep around each action when trimming the waits between them. */
+export const TRIM = {
+  beforeMs: 250,     // before the pointer sets off or the camera starts moving
+  afterMs: 1400,     // after an action, to see what it did
+  settleMs: 800,     // after a zoom ends, for the camera to come to rest
+  startMs: 800, endMs: 2000,
+  minCutMs: 500,     // shorter waits aren't worth a cut
+};
+
+/**
+ * Clips that skip the waits between actions. Every cut is made while the camera and pointer are at rest and
+ * showing the same view on both sides, so nothing jumps except what changed on the page meanwhile.
+ */
+export function trimIdle(marksIn: Mark[], zoomsIn: ZoomRange[], durationMs: number, pointScale: number,
+                         style: CameraStyle = DEFAULT_CAMERA_STYLE): Clip[] {
+  const marks = positioned(marksIn).filter(m => m.t <= durationMs);
+  const whole = (start: number, end: number): Clip => ({ id: newId(), start: Math.round(start), end: Math.round(end), speed: 1, hideCursor: false });
+  if (!marks.length) return [whole(0, durationMs)];
+  const zooms = zoomsIn.filter(z => !z.disabled && z.zoom > 1);
+  const path = new CursorPath(marks, pointScale, 1);
+  // The camera starts zooms and pans early so it has arrived before each click (see CameraPlanner): keep that
+  // run-up, so no cut lands while the camera is already moving. The kept clips play at 1×, so source time works.
+  const settle = settleMs(CAMERA_STYLES[style] ?? CAMERA_STYLES[DEFAULT_CAMERA_STYLE]);
+  const camera = new CameraPlanner(zooms, marks, 1, 1, m => path.setOff(m), t => Math.max(0, t - settle));
+  const begin = (z: ZoomRange) => camera.beginOf(z);
+  const zoomAt = (t: number) => zooms.find(z => t >= begin(z) && t <= z.end) ?? null;
+  const settled = (t: number) => {
+    const ended = zooms.find(z => t > z.end && t < z.end + TRIM.settleMs);
+    return ended ? ended.end + TRIM.settleMs : t;
+  };
+  const wakes = (i: number) => Math.min(path.setOff(marks[i]) ?? marks[i].t - 300, arrivalFor(marks[i]) - settle) - TRIM.beforeMs;
+  const cuts: [number, number][] = [];
+  const first = Math.min(wakes(0), zooms.length ? Math.min(...zooms.map(begin)) : Infinity) - TRIM.startMs;
+  if (first > TRIM.minCutMs) cuts.push([0, first]);
+  for (let i = 0; i + 1 < marks.length; i++) {
+    let a = settled(marks[i].t + TRIM.afterMs), b = wakes(i + 1);
+    const za = zoomAt(a);
+    if (za !== zoomAt(b)) {
+      if (za) a = za.end + TRIM.settleMs;                            // let this zoom finish first
+    }
+    const next = zooms.find(z => begin(z) > a);
+    if (next && b >= begin(next)) b = begin(next) - TRIM.beforeMs;   // and see the next one start
+    if (b - a >= TRIM.minCutMs) cuts.push([a, b]);
+  }
+  const last = settled(Math.max(marks[marks.length - 1].t, ...zooms.map(z => z.end)) + 1) + TRIM.endMs - TRIM.settleMs;
+  if (durationMs - last >= TRIM.minCutMs) cuts.push([last, durationMs]);
+  const clips: Clip[] = [];
+  let from = 0;
+  for (const [a, b] of [...cuts, [durationMs, durationMs]]) {
+    if (a - from >= LIMITS.minClipMs) clips.push(whole(from, a));
+    from = b;
+  }
+  return clips.length ? clips : [whole(0, durationMs)];
 }

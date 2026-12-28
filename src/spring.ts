@@ -7,9 +7,9 @@ export type SpringConfig = { stiffness: number; damping: number; mass: number };
 // reference and tests; the camera now uses CAMERA_STYLES below.
 export const CAMERA_SPRING: SpringConfig = { stiffness: 200, damping: 40, mass: 2.25 };
 export const CURSOR_SPRING: SpringConfig = { stiffness: 470, damping: 70, mass: 3 };
-// A click: the button goes down fast and firm (critically damped, ~90% in 40 ms, no bounce) and comes
-// back up with a quick springy release that pops just past full size before settling.
-export const PRESS_DOWN_SPRING: SpringConfig = { stiffness: 10000, damping: 200, mass: 1 };
+// A click: the pointer squeezes down quickly but visibly (critically damped, ~90% in 70 ms, no bounce) and
+// comes back up with a quick springy release that pops just past full size before settling.
+export const PRESS_DOWN_SPRING: SpringConfig = { stiffness: 3025, damping: 110, mass: 1 };
 export const PRESS_UP_SPRING: SpringConfig = { stiffness: 1225, damping: 35, mass: 1 };
 
 export class Spring {
@@ -52,19 +52,33 @@ export class Spring {
 // camera spring through a faster "lead" spring: the target change is softened first, the camera starts
 // from rest with no kick, picks up speed, then lands softly. Both stages are critically damped, so a
 // zoom never overshoots. Settle times (to 99%): slow 1.5 s, mellow 1.1 s, quick 0.8 s, rapid 0.55 s.
-export type CameraStyle = "slow" | "mellow" | "quick" | "rapid";
+// studio is fitted to a Screen Studio export (within about 1% of its zooms): 90% there in about 0.4 s.
+export type CameraStyle = "studio" | "slow" | "mellow" | "quick" | "rapid";
 export type EasedSpringConfig = { lead: SpringConfig; main: SpringConfig };
-export const CAMERA_STYLE_NAMES: readonly CameraStyle[] = ["slow", "mellow", "quick", "rapid"];
+export const CAMERA_STYLE_NAMES: readonly CameraStyle[] = ["studio", "slow", "mellow", "quick", "rapid"];
 export const DEFAULT_CAMERA_STYLE: CameraStyle = "mellow";
 const LEAD_RATIO = 2.5; // how much faster the lead stage is than the camera stage
 const critical = (omega: number): SpringConfig => ({ stiffness: omega * omega, damping: 2 * omega, mass: 1 });
 const eased = (omega: number): EasedSpringConfig => ({ lead: critical(omega * LEAD_RATIO), main: critical(omega) });
 export const CAMERA_STYLES: Record<CameraStyle, EasedSpringConfig> = {
+  studio: eased(12),
   slow: eased(5.08),
   mellow: eased(6.93),
   quick: eased(9.54),
   rapid: eased(13.89),
 };
+
+const settleCache = new Map<EasedSpringConfig, number>();
+/** How long a camera move takes, from rest, to be 98% of the way there: from then on it has visibly arrived. */
+export function settleMs(config: EasedSpringConfig, share = 0.98): number {
+  const key = share === 0.98 ? settleCache.get(config) : undefined;
+  if (key !== undefined) return key;
+  const s = new EasedSpring(0, config, 1e-6);
+  let t = 0;
+  while (s.value < share && t < 5000) { s.step(1, 1); t++; }
+  if (share === 0.98) settleCache.set(config, t);
+  return t;
+}
 
 /** Two springs in a row: the lead chases the target and the main value chases the lead. Starts with no
  *  jolt, keeps both velocities when the target changes mid-move, and snaps to rest like Spring. */

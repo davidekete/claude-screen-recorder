@@ -187,7 +187,7 @@ test("eased camera starts gently where the old single spring jolts", () => {
 });
 
 test("every camera style lands without overshoot within its settle time", () => {
-  const settle = { slow: 1500, mellow: 1100, quick: 800, rapid: 550 };
+  const settle = { studio: 640, slow: 1500, mellow: 1100, quick: 800, rapid: 550 };
   const halfway = {};
   for (const name of CAMERA_STYLE_NAMES) {
     const values = runSpring(new EasedSpring(1, CAMERA_STYLES[name], 0.0005), 2, 2500);
@@ -223,6 +223,7 @@ test("computeTrack zooms in gently with the eased camera", () => {
   const proj = defaultProject({ width: 1920, height: 1080 }, 6000, [
     { id: "z", start: 1000, end: 4500, zoom: 2, mode: "manual", target: { x: 0.5, y: 0.5 }, snap: 0, instant: false, disabled: false },
   ]);
+  proj.camera.style = "mellow";
   const track = computeTrack(proj, [], 60, 1);
   const first = track.frames.findIndex(f => f.scale > 1);
   assert.ok(first > 0);
@@ -239,6 +240,7 @@ import { cursorShadow } from "../dist/motion.js";
 
 const clickTrack = (kind, t = 1000) => {
   const proj = defaultProject({ width: 1920, height: 1080 }, 3000, []);
+  proj.cursor.clickRings = true;
   const marks = [{ t: 200, label: "start", kind: "move", x: 900, y: 500 }, { t, label: kind, kind, x: 900, y: 500 }];
   const track = computeTrack(proj, marks, 60, 1);
   const at = ms => track.frames[Math.round(ms / (1000 / 60))].cursor;
@@ -421,4 +423,193 @@ test("every module the editor imports is served by the editor's allowlist", asyn
     }
   }
   for (const mod of seen) assert.ok(allowed.has(mod), `${mod} is imported by the editor but not served`);
+});
+
+// ---- Matching Screen Studio
+import { exposures } from "../dist/motion.js";
+import { trimIdle } from "../dist/project.js";
+import { SHAPES } from "../dist/shapes.js";
+
+test("the studio style follows the zoom curve measured from a Screen Studio export", () => {
+  // Zoom level, frame by frame at 30 fps, from the first frame that moved (1x to 2.06x).
+  const measured = [1.059, 1.179, 1.309, 1.442, 1.56, 1.661, 1.749, 1.821, 1.88, 1.927, 1.963, 1.991, 2.013, 2.029, 2.04, 2.05];
+  let best = Infinity;
+  for (let lead = 0; lead < 60; lead += 2) {   // the export doesn't say when within a frame the zoom began
+    const s = new EasedSpring(1, CAMERA_STYLES.studio, 0.0005);
+    s.step(2.06, lead);
+    best = Math.min(best, Math.max(...measured.map(z => Math.abs(s.step(2.06, 1000 / 30) - z))));
+  }
+  assert.ok(best < 0.035, `off by up to ${best.toFixed(3)}x`);
+});
+
+test("a zoom grows around one fixed point", () => {
+  const proj = defaultProject({ width: 2000, height: 1000 }, 5000, [
+    { id: "z", start: 1000, end: 4500, zoom: 2, mode: "manual", target: { x: 0.7, y: 0.3 }, snap: 0.25, instant: false, disabled: false },
+  ]);
+  const moving = computeTrack(proj, [], 30, 2).frames.filter(f => f.scale > 1.05);
+  for (const f of moving) {
+    assert.ok(Math.abs(f.left / (1 - 1 / f.scale) / 2000 - 0.9) < 1e-6);
+    assert.ok(Math.abs(f.top / (1 - 1 / f.scale) / 1000 - 0.1) < 1e-6);
+  }
+});
+
+test("motion blur covers half a frame around it, only while something moves, never across a cut", () => {
+  const proj = defaultProject({ width: 2000, height: 1000 }, 5000, [
+    { id: "z", start: 1000, end: 4500, zoom: 2, mode: "manual", target: { x: 0.5, y: 0.5 }, snap: 0.25, instant: false, disabled: false },
+  ]);
+  proj.clips = [{ id: "a", start: 0, end: 1200, speed: 1, hideCursor: false }, { id: "b", start: 3000, end: 5000, speed: 1, hideCursor: false }];
+  const track = computeTrack(proj, [], 30, 2);
+  assert.equal(exposures(track, 10, 0.5, 2000, 1000), null, "still");
+  assert.equal(exposures(track, 34, 0, 2000, 1000), null, "off");
+  const e = exposures(track, 34, 0.5, 2000, 1000);
+  const [a, b] = [track.frames[33], track.frames[34]];
+  assert.ok(e.length >= 3 && e.length <= 32);
+  const mid = (e[0].scale * e.at(-1).scale) ** 0.5;
+  assert.ok(Math.abs(mid - b.scale) < 1e-6, "centred on the frame");
+  assert.ok(e.at(-1).scale / e[0].scale < (b.scale / a.scale) ** 0.5 + 1e-9);
+  const cut = track.frames.findIndex(f => f.src >= 3000);
+  assert.equal(track.frames[cut].cut, true);
+  assert.equal(exposures(track, cut, 0.5, 2000, 1000), null, "cut");
+});
+
+test("the pointer turns into the target's shape as it lands", () => {
+  const marks = twoClicks(1700, 500);
+  marks[1].cursor = "hand";
+  const p = new CursorPath(marks, 2, 1), [mv] = p.moves;
+  assert.equal(p.shapeAt(500), "arrow");
+  assert.equal(p.shapeAt((mv.start + mv.end) / 2), "arrow");
+  assert.equal(p.shapeAt(mv.end - 5), "hand");
+  assert.equal(p.shapeAt(5000), "hand");
+  for (const layers of Object.values(SHAPES)) assert.ok(layers.length >= 2);
+});
+
+test("trimIdle cuts long waits, with the camera and pointer at rest on both sides", () => {
+  const marks = positioned([
+    { t: 5000, label: "a", kind: "click", x: 300, y: 300 },
+    { t: 20000, label: "b", kind: "click", x: 1500, y: 800 },
+    { t: 24000, label: "c", kind: "type", x: 1500, y: 800 },
+    { t: 45000, label: "d", kind: "move", x: 200, y: 200 },
+  ]);
+  const zooms = planZooms(marks, 60000);
+  const clips = trimIdle(marks, zooms, 60000, 2);
+  assert.ok(clips.reduce((n, c) => n + c.end - c.start, 0) < 26000, JSON.stringify(clips));
+  for (const m of marks) assert.ok(clips.some(c => c.start <= m.t - 300 && c.end >= m.t + 1000), `keeps ${m.label}`);
+  const full = defaultProject({ width: 1920, height: 1080 }, 60000, zooms);
+  const frames = computeTrack(full, marks, 60, 2).frames;
+  const at = t => frames[Math.min(frames.length - 1, Math.round(t * 60 / 1000))];
+  // The pointer drifts a little at rest (in output time), so it's checked in the trimmed video: no jump at a cut.
+  const trimmed = computeTrack({ ...full, clips }, marks, 60, 2);
+  for (let i = 1; i < clips.length; i++) {
+    const a = at(clips[i - 1].end), b = at(clips[i].start);
+    assert.ok(Math.abs(a.scale - b.scale) < 0.01, `camera jumps at cut ${i}: ${a.scale} to ${b.scale}`);
+    const n = Math.round(trimmed.map.outStarts[i] * 60 / 1000);
+    const p = trimmed.frames[n - 1].cursor, q = trimmed.frames[n].cursor;
+    assert.ok(Math.hypot(p.x - q.x, p.y - q.y) < 1, `pointer jumps at cut ${i}`);
+  }
+  assert.equal(trimIdle([], [], 5000, 2).length, 1);
+});
+
+test("old edits keep their look; new ones start matched to Screen Studio", () => {
+  const old = normalizeProject({ video: { width: 100, height: 100 }, camera: { style: "mellow" } }, 1000);
+  assert.deepEqual(old.camera, { style: "mellow", blur: 0 });
+  assert.deepEqual(defaultProject({ width: 100, height: 100 }, 1000, []).camera, { style: "studio", blur: 0.5 });
+});
+
+// ---- The camera arrives before the click
+
+const zoomOf = (start, end, extra = {}) => ({ id: "z", start, end, zoom: 2, mode: "auto", snap: 0, instant: false, disabled: false, ...extra });
+// How far the camera still has to go (share of its move) when the button goes down for each click.
+function leftAtPress(project, marks) {
+  const track = computeTrack(project, marks, 60, 2);
+  const at = t => track.frames[Math.round((track.map.srcToOut(t) / 1000) * 60)];
+  return marks.filter(m => m.kind === "click").map(m => {
+    const f = at(pressStrokes(m)[0][0]), end = at(m.t + 1500);
+    const span = Math.abs(end.scale - 1) + Math.abs(end.left) + Math.abs(end.top) || 1;
+    return (Math.abs(end.scale - f.scale) + Math.abs(end.left - f.left) + Math.abs(end.top - f.top)) / span;
+  });
+}
+
+test("each zoom starts early enough to have settled before its first click, whatever the style", () => {
+  for (const style of ["studio", "mellow", "slow"]) {
+    const proj = defaultProject({ width: 1920, height: 1080 }, 8000, [zoomOf(1800, 6000)]);
+    proj.camera = { style, blur: 0 };
+    const marks = positioned([{ t: 2000, label: "a", kind: "click", x: 1500, y: 800 }]);
+    const [left] = leftAtPress(proj, marks);
+    assert.ok(left < 0.03, `${style}: ${(left * 100).toFixed(1)}% of the zoom still to go at the click`);
+  }
+});
+
+test("a pan to the next group has settled before its click, but never leaves the last group early", () => {
+  const proj = defaultProject({ width: 1920, height: 1080 }, 9000, [zoomOf(500, 8000)]);
+  proj.camera = { style: "mellow", blur: 0 };
+  const marks = positioned([
+    { t: 1500, label: "a", kind: "click", x: 200, y: 200 },
+    { t: 3000, label: "b", kind: "click", x: 1700, y: 900 },
+  ]);
+  const track = computeTrack(proj, marks, 60, 2);
+  const frame = t => track.frames[Math.round((t / 1000) * 60)];
+  const panEnd = frame(5000).left;
+  assert.ok(Math.abs(frame(pressStrokes(marks[1])[0][0]).left - panEnd) / panEnd < 0.03, "arrived at b before its click");
+  // Even when the next click is so close that the run-up would start before this one, the camera stays put
+  // until shortly after it.
+  const close = positioned([marks[0], { ...marks[1], t: 2000 }]);
+  const planner = new CameraPlanner([zoomOf(500, 8000)], close, 1920, 1080, undefined, t => t - 1100);
+  assert.equal(planner.focusAt(1640).x, 200, "still on a just after its click");
+  assert.equal(planner.focusAt(1660).x, 1700, "then straight on to b");
+});
+
+test("the camera's run-up never reaches back across a cut, and an instant zoom stays instant", () => {
+  const proj = defaultProject({ width: 1920, height: 1080 }, 8000, [zoomOf(3100, 6000)]);
+  proj.clips = [
+    { id: "a", start: 0, end: 2000, speed: 1, hideCursor: false },
+    { id: "b", start: 3000, end: 8000, speed: 1, hideCursor: false },
+  ];
+  const marks = positioned([{ t: 3300, label: "a", kind: "click", x: 1500, y: 800 }]);
+  const track = computeTrack(proj, marks, 60, 2);
+  assert.ok(track.frames.filter(f => f.src < 2000).every(f => f.scale === 1), "no zooming before the cut");
+  const planner = new CameraPlanner([zoomOf(3100, 6000, { instant: true })], marks, 1920, 1080, undefined, t => t - 800);
+  assert.equal(planner.beginOf(planner["zooms"][0]), 3100);
+});
+
+// ---- The pointer at rest, and on a click
+
+import { idleDrift, DRIFT } from "../dist/cursor.js";
+
+test("a resting pointer drifts a few points, smoothly, and is back in place for every move and click", () => {
+  const marks = positioned([
+    { t: 1000, label: "a", kind: "click", x: 400, y: 400 },
+    { t: 9000, label: "b", kind: "click", x: 1400, y: 700 },
+  ]);
+  const proj = defaultProject({ width: 1920, height: 1080 }, 12000, []);
+  const track = computeTrack(proj, marks, 60, 2);
+  const path = new CursorPath(marks, 2, 1);
+  const off = track.frames.map(f => { const p = path.at(f.src); return Math.hypot(f.cursor.x - p.x, f.cursor.y - p.y); });
+  const most = Math.max(...off);
+  assert.ok(most > 2 && most <= DRIFT.amplitudePt * 2 * 1.01, `drifts up to ${most.toFixed(2)} px`);
+  for (const m of marks) for (const [down, up] of pressStrokes(m)) {
+    for (let t = down - 100; t <= up; t += 1000 / 60) assert.equal(off[Math.round(t * 60 / 1000)], 0, `still at ${t} for ${m.label}`);
+  }
+  for (let i = 1; i < track.frames.length; i++) {
+    const a = track.frames[i - 1].cursor, b = track.frames[i].cursor;
+    if (off[i] || off[i - 1]) assert.ok(Math.hypot(a.x - b.x, a.y - b.y) < 0.5, `drift is slow (frame ${i})`);
+  }
+  assert.deepEqual(idleDrift(5000, [[0, 10000]]), { x: 0, y: 0 });
+  const jump = defaultProject({ width: 1920, height: 1080 }, 12000, []);
+  jump.cursor.smoothing = "off";
+  assert.ok(computeTrack(jump, marks, 60, 2).frames.every(f => f.cursor.x === 400 || f.cursor.x === 1400), "Jump doesn't drift");
+});
+
+test("a click squeezes the pointer visibly, then it pops back past full size", () => {
+  const marks = positioned([{ t: 1000, label: "a", kind: "click", x: 400, y: 400 }]);
+  const proj = defaultProject({ width: 1920, height: 1080 }, 3000, []);
+  proj.cursor.tilt = false;
+  const frames = computeTrack(proj, marks, 60, 2).frames;
+  const full = frames[30].cursor.scale;
+  const sizes = frames.slice(55, 90).map(f => f.cursor.scale / full);
+  const [down, up] = pressStrokes(marks[0])[0];
+  const at = t => frames[Math.round(t * 60 / 1000)].cursor.scale / full;
+  assert.ok(at(down + 17) > 0.85, "eases in rather than snapping");
+  assert.ok(Math.min(...sizes) < 0.8, `squeezes to ${Math.min(...sizes).toFixed(2)}`);
+  assert.ok(Math.max(...sizes) > 1.01, "pops past full size on release");
+  assert.ok(Math.abs(at(up + 600) - 1) < 0.005, "and settles");
 });

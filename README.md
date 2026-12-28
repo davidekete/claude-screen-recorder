@@ -1,131 +1,110 @@
 # claude-screen-recorder
 
-A small MCP server that lets Claude record a window on macOS. Claude starts a recording, drives the browser and stops it. The server then renders an edited copy that zooms in on each action and draws the pointer.
+Polished screen recordings, made by Claude. An MCP server for macOS that lets Claude record a window while it works, then turns the raw take into a Screen Studio–style video: smooth auto-zooms on every click, a drawn pointer that moves like a real hand, cuts, speed-ups, text, and a background.
 
-Recording happens on your Mac at full frame rate (30 to 60 fps). Only the finished file travels to Claude.
+- **Record**: Claude starts a recording, does the task (in a browser or any app), and marks each action as it goes.
+- **Edit**: a local browser editor with a live preview, timeline, zooms, text and styling. What plays in the preview is what exports.
+- **Render**: an MP4 with zooms that arrive before each click, a pointer that glides, presses and leans, and motion blur.
 
-## Tools
+Recording runs on your Mac at up to 60 fps with Apple's ScreenCaptureKit. Nothing is uploaded: only the finished file goes to Claude, and the editor listens on `127.0.0.1` only.
 
-| Tool | What it does |
+## Requirements
+
+- macOS 15 or later on Apple silicon (the recorder helper is built for arm64)
+- Node.js 20 or later
+- ffmpeg: `brew install ffmpeg`
+- Claude Desktop, Claude Code, or another MCP client
+
+## Install
+
+Install the latest release from GitHub:
+
+```sh
+npm install -g https://github.com/davidekete/claude-screen-recorder/releases/latest/download/claude-screen-recorder.tgz
+```
+
+The package includes the built recorder helper (`SCKRecorder.app`). To build from source instead, see [Development](docs/development.md).
+
+Then find the paths you'll need for the config:
+
+```sh
+which node                                         # e.g. /opt/homebrew/bin/node
+which ffmpeg                                       # e.g. /opt/homebrew/bin/ffmpeg
+echo "$(npm root -g)/claude-screen-recorder/dist/index.js"
+```
+
+### Claude Desktop
+
+Open **Settings → Developer → Edit Config** and add the server to `claude_desktop_config.json`, using your own paths:
+
+```json
+{
+  "mcpServers": {
+    "screen-recorder": {
+      "command": "/opt/homebrew/bin/node",
+      "args": ["/opt/homebrew/lib/node_modules/claude-screen-recorder/dist/index.js"],
+      "env": {
+        "FFMPEG_PATH": "/opt/homebrew/bin/ffmpeg",
+        "RECORDINGS_DIR": "/Users/YOU/Movies/claude-recordings"
+      }
+    }
+  }
+}
+```
+
+Use full paths: Claude Desktop starts servers without your shell's `PATH`. Restart Claude afterwards.
+
+### Claude Code
+
+```sh
+claude mcp add screen-recorder \
+  -e FFMPEG_PATH=/opt/homebrew/bin/ffmpeg \
+  -e RECORDINGS_DIR="$HOME/Movies/claude-recordings" \
+  -- "$(which node)" "$(npm root -g)/claude-screen-recorder/dist/index.js"
+```
+
+### Screen Recording permission
+
+The first recording makes macOS ask for **Screen Recording** permission for **SCK Recorder**. Allow it in **System Settings → Privacy & Security → Screen & System Audio Recording**. If recording fails, ask Claude to run `check_permission`: it reports what's missing and what to do.
+
+## Use it
+
+Ask Claude something like:
+
+> Record the Chrome window while you sign up for the newsletter on example.com, then open the editor.
+
+Claude lists the windows, starts recording, marks each click and keystroke as it acts, stops, and opens the editor. From there you can tweak the edit and export, or ask Claude to render it (`render_edit`). Files go to `RECORDINGS_DIR` (default `~/Movies/claude-recordings`):
+
+| File | What it is |
 | --- | --- |
-| `list_windows` | Visible windows with app, title and bounds, plus the screen's Retina scale |
-| `start_recording` | Records the main screen, cropped to a window (`app`, `title`) or a `region`. Returns an id |
-| `mark` | Logs an action (`kind`, `x`, `y`, `label`) with its time in the video |
-| `stop_recording` | Finishes the MP4 cleanly and writes `<name>.marks.json` beside it |
-| `open_editor` | Opens the video editor for a recording in your browser and returns its URL |
-| `plan_zooms` | Creates the edit `<name>.edit.json` if needed and returns its zooms: one per burst of clicks or typing |
-| `render_edit` | Renders `<name>.edited.mp4` with the edit: cuts, speed, zooms, text, background and a drawn pointer. Runs in the background |
-| `render_status` | Progress of a render |
+| `<name>.mp4` | The raw recording |
+| `<name>.marks.json` | Every action Claude marked: time, kind, position, pointer shape |
+| `<name>.edit.json` | The edit: clips, zooms, text, background, pointer and camera settings |
+| `<name>.edited.mp4` | The rendered video |
 
-## Setup
-
-1. Install ffmpeg:
-
-   ```sh
-   brew install ffmpeg
-   which ffmpeg   # /opt/homebrew/bin/ffmpeg on Apple Silicon, /usr/local/bin/ffmpeg on Intel
-   which node     # you need this path in step 3
-   ```
-
-2. Build:
-
-   ```sh
-   npm install
-   npm run build
-   ```
-
-3. Add it to Claude: in the Claude desktop app, open **Settings > Developer > Edit Config** and add this to `claude_desktop_config.json` (use your own paths):
-
-   ```json
-   {
-     "mcpServers": {
-       "screen-recorder": {
-         "command": "/opt/homebrew/bin/node",
-         "args": ["/Users/YOU/code/claude-screen-recorder/dist/index.js"],
-         "env": {
-           "FFMPEG_PATH": "/opt/homebrew/bin/ffmpeg",
-           "RECORDINGS_DIR": "/Users/YOU/Movies/claude-recordings"
-         }
-       }
-     }
-   }
-   ```
-
-   Use full paths for `node` and `ffmpeg`. Claude starts MCP servers without your shell's `PATH`.
-
-4. Restart Claude. The first recording makes macOS ask for **Screen Recording** permission for Claude. Allow it in **System Settings > Privacy & Security > Screen & System Audio Recording**, then restart Claude again.
-
-5. In the chat where Claude will record, use **+ > Add folder** to connect your `RECORDINGS_DIR`. That's how Claude picks up the finished files.
-
-## The editor
-
-`open_editor` (or `npm run editor -- demo.mp4` in a terminal) opens a local editor in your browser:
-
-- **Preview** that plays exactly like the export: the same camera, pointer and text, drawn from the same code.
-- **Clips**: split at the playhead (`S`), drag a clip's edges to trim it, cut a clip out, or play it at 0.25× to 16×. You can also hide the pointer in one clip.
-- **Zooms**: drag to move, drag the edges to resize, double-click the Zooms lane to add one. Set the zoom level, follow the clicks or hold a fixed point (click the frame to aim), edge snapping, and cut instead of animate.
-- **Text**: double-click the Text lane (or press `T`) to add text. Set the font, size, colours, background box, wrap width, alignment and fade, and drag it into place in the preview. macOS draws the text, so the preview and export look the same.
-- **Background**: a gradient or solid colour around the recording, with padding, rounded corners and a shadow.
-- **Pointer**: show or hide it, its size, click rings, and how smoothly it moves.
-- Undo and redo (`⌘Z`, `⇧⌘Z`), keyboard shortcuts, and **Export** with progress.
-
-Edits are saved to `<name>.edit.json` as you make them. The server listens on `127.0.0.1` only, and every request needs the random token in the editor URL. If the recording file changes (a new take with the same name), the old edit is kept as `<name>.edit.previous-<time>.json` and a new one starts.
-
-## Zooms and the edited video
-
-Each `mark` with `x` and `y` tells the renderer where an action happens:
-
-- `kind: "click"`, `"double-click"`, `"right-click"` or `"type"` creates a zoom; `"move"` and `"scroll"` only move the pointer.
-- `space: "region"` (default): points from the recorded area's top-left. `"screen"`: screen points. `"page"`: web page pixels, which needs `page_origin` (where the page's top-left sits inside the recorded area, in points) in `start_recording`.
-
-How zooms are planned:
-
-- Each action gets a window from 0.3 s before it to 2.5 s after it. Windows less than 2.5 s apart merge into one zoom, so the camera doesn't bounce in and out. Nothing new starts in the last second, and every zoom ends 0.8 s before the video does.
-- Inside a zoom, actions that fit in about half the zoomed view are one "stop". The camera holds still on a stop and pans when the next action is outside it. Near an edge it sits flush with the edge rather than showing past it.
-- The camera moves on springs stepped at a fixed rate, so every render gives the same motion.
-- The pointer moves like a hand on a mouse, planned ahead from the marks: it starts from rest, speeds up and slows to a stop (a minimum-jerk speed profile, with no kick at either end), takes longer for longer moves but much less than proportionally (Fitts's law), follows a gentle arc because the hand pivots at the wrist, and on long moves overshoots by a hair and corrects back. It lands 0.12 s before the button goes down and stays 0.08 s after it comes back up. Movement sets the pace: Quick, Smooth (default), Slow, or Jump (no movement). The camera starts panning to the next group as the pointer sets off for it.
-- While it moves, the pointer leans into the direction of travel, up to about 9°, and stands up again when it stops, like Screen Studio's "Rotate cursor while moving". Turn it off with Tilt while moving in the editor (`cursor.tilt` in the edit).
-- Clicks are pressed like a real mouse button. The pointer goes down fast to 82% of its size with its shadow tucked in, as if pushed against the screen, holds for 0.1 s, then springs back up with a small pop past full size. A left click registers on release, so the press ends at the mark; a right-click opens its menu on press, so the press starts at the mark; a double-click is two quick presses. Each press starts a blue ring.
-- Zooms and pans ease in and out the way Screen Studio's do. A lone spring jumps off the line when it gets a new target, so the camera spring is fed through a faster "lead" spring: the camera starts from rest, picks up speed, then lands softly, and never overshoots. A zoom that changes target mid-move carries its speed into the new move.
-- `camera.style` in the edit sets how fast that happens, named after Screen Studio's zoom animation styles: `slow` (settles in about 1.5 s), `mellow` (1.1 s, the default), `quick` (0.8 s) and `rapid` (0.55 s). Pick it under Zooms → Animation in the editor, with `zoom_animation` in `render_edit`, or with `--zoom-animation` on the command line. Edits saved before this setting existed open as `mellow`.
-
-Zooms live in `<name>.edit.json` with the rest of the edit. Change them in the editor or in the file: `start`/`end` (ms in the recording), `zoom` (1–6), `mode` (`"auto"` follows the marks, `"manual"` holds `target: {x, y}` in 0–1), `snap` (0–0.45), `instant` (cut instead of animate) and `disabled`. Zooms must not overlap. Pass `replan: true` to rebuild them from the marks. A `<name>.zooms.json` from an earlier version is used to start the edit.
-
-From a terminal:
+You can also open the editor or render from a terminal:
 
 ```sh
-npm run render -- ~/Movies/claude-recordings/demo.mp4               # plan if needed, then render
-npm run render -- ~/Movies/claude-recordings/demo.mp4 --plan-only   # just create the edit and list it
-npm run editor -- ~/Movies/claude-recordings/demo.mp4               # open the editor
-npm run render -- demo.mp4 --zoom 2.5 --replan --cursor-size 2 --out demo-final.mp4
-npm run render -- demo.mp4 --zoom-animation quick                    # faster zoom animation, saved to the edit
-npm run render -- demo.mp4 --no-cursor                               # hide the pointer (saved; --cursor brings it back)
+claude-screen-recorder-editor ~/Movies/claude-recordings/demo.mp4
+claude-screen-recorder-render ~/Movies/claude-recordings/demo.mp4 --trim-idle --height 1080
 ```
 
-Rendering runs on the CPU and takes about 2.5 times the video's length for a 2400×1600 recording (a 1-minute video takes about 2.5 minutes). Zooming in on a Retina recording stays sharp up to 2×. The video is written to a `.partial` file and moved into place only when the render succeeds, so a failed render never replaces a good one.
+## Docs
 
-## Recording on macOS 26 and later (ScreenCaptureKit helper)
-
-On recent macOS versions ffmpeg's screen capture (AVFoundation) and `screencapture -v` can stop delivering frames. The server then uses a small Swift helper built on ScreenCaptureKit, Apple's current capture API. Build it once (needs the Xcode command line tools):
-
-```sh
-npm run build:helper            # writes dist/sck-recorder and dist/SCKRecorder.app (Apple silicon, macOS 15+)
-./dist/sck-recorder --check     # from Terminal: checks (and asks for) Screen Recording permission
-```
-
-With the helper, `start_recording` with `app` records that window's own pixels: windows on top of it don't show, and it can sit on another Space. Visible windows are preferred over minimized or hidden ones.
-
-The server launches `dist/SCKRecorder.app` with `open`, so macOS asks for Screen Recording permission for **SCK Recorder** by name; allow it in System Settings > Privacy & Security > Screen & System Audio Recording. The build signs the app ad hoc, so after a rebuild macOS may ask again. If the app isn't built, the server runs `dist/sck-recorder` directly, and then the `node` that runs this server needs the permission instead (`check_permission` prints its path). If the helper can't start for any other reason, recording falls back to ffmpeg, then `screencapture`.
+- [Recording](docs/recording.md): the MCP tools, marks, exact timing in browsers, and the ScreenCaptureKit helper
+- [The editor](docs/editor.md): timeline, zooms, text, background, pointer, camera, shortcuts
+- [Rendering and the edit file](docs/rendering.md): the render CLI and every field of `<name>.edit.json`
+- [How the motion works](docs/motion.md): zoom planning, the camera, and the pointer
+- [Development](docs/development.md): building from source, tests, project layout, releasing
+- [Changelog](CHANGELOG.md)
 
 ## Good to know
 
-- **Without the helper, it records a region of the screen, not the window itself.** Anything that covers the window ends up in the video, so keep the window in front. Main display only. Build the ScreenCaptureKit helper (above) to record the window's own pixels.
-- **Clicks Claude makes through browser tools are invisible to the recorder.** Those tools send events straight to the page, so the real pointer never moves. That's what `mark` is for: Claude logs each action and its position, and `render_edit` zooms there and draws the pointer.
-- **Your own mouse is recorded**, clicks included, unless you start with `capture_cursor: false`. Use that when Claude drives, so the video doesn't show two pointers.
-- **Mark times can be about 0.1 s early**: the clock starts when ffmpeg reports its first frame, slightly after the frame itself.
-- **The browser built into the Claude app is part of Claude's window.** Record `app: "Claude"`, and Claude crops to the browser pane when editing. For Chrome, use `app: "Google Chrome"`.
-- Video is encoded with Apple's hardware encoder (`h264_videotoolbox`) at 16 Mbps, which keeps text sharp without loading the CPU.
+- **Claude's browser clicks don't move the real pointer.** Browser tools send events straight to the page, so the recorder can't see them. That's what `mark` is for: the renderer draws the pointer from the marks. Start with `capture_cursor: false` so your own pointer doesn't appear too.
+- **With the ScreenCaptureKit helper, a window recording shows only that window's pixels**: windows on top don't appear. Without it, recording falls back to a screen region, and anything covering the window is recorded.
+- **The browser built into the Claude app is part of Claude's window.** Record `app: "Claude"`. For Chrome, use `app: "Google Chrome"`.
+- Rendering runs on the CPU at about 2 to 5 times the video's length, depending on size and motion blur.
 
-## Ideas for v2
+## License
 
-- Record the Claude browser pane alone by passing its bounds.
+[MIT](LICENSE)

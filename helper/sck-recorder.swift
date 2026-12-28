@@ -59,6 +59,8 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, SCRecordingOut
     }
 
     func recordingOutputDidStartRecording(_ recordingOutput: SCRecordingOutput) {
+        // The server times marks from this moment, not from when it notices the line below.
+        print("STARTED_AT \(Int(Date().timeIntervalSince1970 * 1000))")
         print("STARTED")
     }
 
@@ -182,6 +184,9 @@ Task {
     config.showsCursor = flag("--cursor")
     config.queueDepth = 6
     config.capturesAudio = false
+    // In full screen, Chrome's toolbar is a separate child window. Captured along with the page, it makes the
+    // content taller than the size worked out above, so everything is shrunk to fit and marks land off target.
+    config.includeChildWindows = false
 
     let recordingConfig = SCRecordingOutputConfiguration()
     recordingConfig.outputURL = URL(fileURLWithPath: out)
