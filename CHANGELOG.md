@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- **Renamed to screen-recorder-mcp**, because it works with any agent. The old `claude-screen-recorder` commands still work, the install line replaces the old package, and existing recordings stay in `~/Movies/claude-recordings`. New installs record to `~/Movies/screen-recordings`.
+- **Setup for every common MCP client**: `setup` finds and configures Claude Desktop, Claude Code, Cursor, VS Code, Windsurf, Gemini CLI and Codex, asking for each. `--only cursor,vscode` picks apps, `doctor` checks each one, and `uninstall` removes it from all of them.
+- **Agents learn how to use it on their own**: the server sends instructions when an agent connects, offers a `record_demo` prompt that walks through a whole recording, and its tool descriptions say when to use each tool.
+- **Runs with npx**: `npx -y screen-recorder-mcp`, for clients that install MCP servers that way, and listed in the MCP Registry.
+- The README explains how it works, with diagrams.
+
 ## 0.2.2
 
 - **Faster exports**: frames are composited on all but one core (sized to the Mac's memory), and a still camera on an unchanged screen reuses the last frame's picture. The Arkiv tutorial at 1080p went from 116 s to 37 s, with byte-identical output.

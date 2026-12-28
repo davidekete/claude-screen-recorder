@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Open the editor for a recording:  claude-screen-recorder-editor <recording.mp4> [--port 4321] [--no-open]
+// Open the editor for a recording:  screen-recorder-mcp-editor <recording.mp4> [--port 4321] [--no-open]
 
 import { parseArgs } from "node:util";
 import { execFile } from "node:child_process";
@@ -13,7 +13,7 @@ const { values, positionals } = parseArgs({
 });
 const file = positionals[0];
 if (!file) {
-  console.error("usage: claude-screen-recorder-editor <recording.mp4> [--port 4321] [--no-open]");
+  console.error("usage: screen-recorder-mcp-editor <recording.mp4> [--port 4321] [--no-open]");
   process.exit(2);
 }
 let port = 0;

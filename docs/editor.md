@@ -3,7 +3,7 @@
 Open it with the `open_editor` tool, or from a terminal:
 
 ```sh
-claude-screen-recorder-editor ~/Movies/claude-recordings/demo.mp4 [--port 4321] [--no-open]
+screen-recorder-mcp-editor ~/Movies/screen-recordings/demo.mp4 [--port 4321] [--no-open]
 ```
 
 It runs a small local server and opens the editor in your browser. Edits save to `<name>.edit.json` as you make them; there's no Save button.

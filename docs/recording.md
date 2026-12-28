@@ -1,6 +1,6 @@
 # Recording
 
-The MCP server gives Claude these tools. A typical session is `list_windows` → `start_recording` → (`mark` before or after each action) → `stop_recording` → `open_editor` or `render_edit`.
+The MCP server gives your agent these tools. When it connects, it also tells the agent how to use them, and it offers a `record_demo` prompt that walks through a whole recording. A typical session is `list_windows` → `start_recording` → (`mark` before or after each action) → `stop_recording` → `open_editor` or `render_edit`.
 
 ## Tools
 
@@ -20,13 +20,13 @@ The MCP server gives Claude these tools. A typical session is `list_windows` →
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `app` | | Record the largest window of this app, e.g. `"Google Chrome"` or `"Claude"` |
+| `app` | | Record the largest window of this app, e.g. `"Google Chrome"` or `"Safari"` |
 | `title` | | Narrow to a window whose title contains this text |
 | `region` | | `{x, y, w, h}` in screen points, top-left origin. Overrides `app` and `title` |
 | `fps` | 30 | 10 to 60 |
 | `name` | timestamp | File name stem |
 | `page_origin` | | Where the web page's top-left sits inside the recorded area, in points. Lets `mark` take page coordinates |
-| `capture_cursor` | true | Record the real mouse pointer. Turn it off when Claude drives a browser, so only the drawn pointer shows |
+| `capture_cursor` | true | Record the real mouse pointer. Turn it off when the agent drives a browser, so only the drawn pointer shows |
 
 ### `mark`
 
@@ -55,7 +55,7 @@ The MCP server gives Claude these tools. A typical session is `list_windows` →
 | `trim_idle` | Cut the waits between actions. Replaces the edit's clips |
 | `resolution` | `source`, `1080p`, `1440p` or `4k` |
 
-## Exact marks when Claude drives a browser
+## Exact marks when the agent drives a browser
 
 A `mark` sent just before a browser action lands 1 to 2 seconds early, because the action takes that long to happen. For exact timing, have the page note the real moment and mark it afterwards:
 
@@ -89,7 +89,7 @@ Video is encoded with Apple's hardware encoder (`h264_videotoolbox`) at 16 Mbps,
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `FFMPEG_PATH` | `/opt/homebrew/bin/ffmpeg` | ffmpeg to use for encoding and rendering |
-| `RECORDINGS_DIR` | `~/Movies/claude-recordings` | Where recordings and edits go |
+| `RECORDINGS_DIR` | `~/Movies/screen-recordings` (`~/Movies/claude-recordings` if it already exists) | Where recordings and edits go |
 | `SCK_RECORDER_APP` | `dist/SCKRecorder.app` | The recorder app bundle |
 | `SCK_RECORDER_PATH` | `dist/sck-recorder` | The recorder binary, when run directly |
 
@@ -97,5 +97,5 @@ Video is encoded with Apple's hardware encoder (`h264_videotoolbox`) at 16 Mbps,
 
 - **Your own mouse is recorded** with `capture_cursor: true` (the default), clicks included.
 - **Mark times can be about 0.1 s early**: the clock starts when the recorder reports its first frame, slightly after the frame itself.
-- **The Claude app's built-in browser is part of Claude's window.** Record `app: "Claude"`; crop to the browser pane when editing.
-- In Claude Desktop, use **+ → Add folder** to connect `RECORDINGS_DIR` to the chat, so Claude can pick up the finished files.
+- **A browser built into an AI app is part of that app's window.** Record the app itself, such as `app: "Claude"`, and crop to the browser pane when editing.
+- To let a chat app pick up the finished files, connect `RECORDINGS_DIR` to it. In Claude Desktop, that's **+ → Add folder**.

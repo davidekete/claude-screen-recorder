@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Render a recording from the command line:
-//   claude-screen-recorder-render <recording.mp4> [--zoom 2] [--replan] [--plan-only] [--no-cursor|--cursor] [--cursor-size 1.5] [--zoom-animation mellow] [--out file.mp4]
+//   screen-recorder-mcp-render <recording.mp4> [--zoom 2] [--replan] [--plan-only] [--no-cursor|--cursor] [--cursor-size 1.5] [--zoom-animation mellow] [--out file.mp4]
 // Pointer and zoom-animation flags are saved into <name>.edit.json, so later renders and the editor keep them.
 
 import { parseArgs } from "node:util";
@@ -8,7 +8,7 @@ import { loadSession, pathsFor, renderFile } from "./edit.js";
 import { CAMERA_STYLE_NAMES, type CameraStyle } from "./spring.js";
 
 const FFMPEG = process.env.FFMPEG_PATH ?? "/opt/homebrew/bin/ffmpeg";
-const USAGE = "usage: claude-screen-recorder-render <recording.mp4> [--zoom 2] [--replan] [--plan-only] [--no-cursor|--cursor] [--cursor-size 1.5] [--zoom-animation studio|slow|mellow|quick|rapid] [--motion-blur 0.5] [--trim-idle] [--height 1080] [--out file.mp4]\n(pointer and zoom-animation flags are saved into the edit)";
+const USAGE = "usage: screen-recorder-mcp-render <recording.mp4> [--zoom 2] [--replan] [--plan-only] [--no-cursor|--cursor] [--cursor-size 1.5] [--zoom-animation studio|slow|mellow|quick|rapid] [--motion-blur 0.5] [--trim-idle] [--height 1080] [--out file.mp4]\n(pointer and zoom-animation flags are saved into the edit)";
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
