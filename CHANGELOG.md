@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+- **Faster exports**: frames are composited on all but one core (sized to the Mac's memory), and a still camera on an unchanged screen reuses the last frame's picture. The Arkiv tutorial at 1080p went from 116 s to 37 s, with byte-identical output.
+
 ## 0.2.1
 
 - **One-line install**: `curl -fsSL https://raw.githubusercontent.com/davidekete/claude-screen-recorder/main/install.sh | bash` installs Node and ffmpeg if needed, installs the package, and sets it up.

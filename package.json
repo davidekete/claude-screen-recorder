@@ -1,6 +1,6 @@
 {
   "name": "claude-screen-recorder",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "MCP server that lets Claude record a window on macOS, then renders it Screen Studio-style: auto-zooms, a drawn pointer, cuts, text and a background",
   "keywords": [
     "mcp",

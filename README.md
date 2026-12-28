@@ -71,7 +71,7 @@ claude-screen-recorder-render ~/Movies/claude-recordings/demo.mp4 --trim-idle --
 - **Claude's browser clicks don't move the real pointer.** Browser tools send events straight to the page, so the recorder can't see them. That's what `mark` is for: the renderer draws the pointer from the marks. Start with `capture_cursor: false` so your own pointer doesn't appear too.
 - **With the ScreenCaptureKit helper, a window recording shows only that window's pixels**: windows on top don't appear. Without it, recording falls back to a screen region, and anything covering the window is recorded.
 - **The browser built into the Claude app is part of Claude's window.** Record `app: "Claude"`. For Chrome, use `app: "Google Chrome"`.
-- Rendering runs on the CPU at about 2 to 5 times the video's length, depending on size and motion blur.
+- Rendering uses all your Mac's cores: a 1080p export with motion blur takes about 1.4 times the video's length, a full-size Retina export about 1.6 times.
 
 ## License
 

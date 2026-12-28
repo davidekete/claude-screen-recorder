@@ -212,6 +212,7 @@ export type Exposure = { scale: number; left: number; top: number; cursor: { x: 
  * Motion blur, as a camera shutter makes it: the moments to average for frame n. `shutter` is how much of the
  * frame's movement is smeared; 0.5 (a 180 degree shutter) is what Screen Studio exports measure. Few moments for
  * slow moves, many for fast ones, so the smear never breaks up into ghosts. Null when nothing visibly moves.
+ * (Spaced in recording pixels even for a smaller export: spacing them in output pixels leaves ghosts of sharp text.)
  */
 export function exposures(track: Track, n: number, shutter: number, W: number, H: number): Exposure[] | null {
   const b = track.frames[n], a = track.frames[n - 1];
