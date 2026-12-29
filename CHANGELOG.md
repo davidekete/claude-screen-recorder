@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- **Only videos in the recordings folder**: the marks, the edit and cached text images now go in a hidden `.screen-recorder` folder beside the videos, and unfinished renders are hidden dot files. Files from earlier versions are moved there the first time a recording is opened or rendered.
+
 ## 0.3.0
 
 - **Renamed to screen-recorder-mcp**, because it works with any agent. The old `claude-screen-recorder` commands still work, the install line replaces the old package, and existing recordings stay in `~/Movies/claude-recordings`. New installs record to `~/Movies/screen-recordings`.

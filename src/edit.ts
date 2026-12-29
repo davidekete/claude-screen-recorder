@@ -1,30 +1,52 @@
-// Files around a recording, and the steps that use them:
-//   name.mp4            the recording
-//   name.marks.json     written by stop_recording
-//   name.edit.json      the edit: cuts, speeds, zooms, text, background, cursor. Safe to edit by hand
-//   name.edit-assets/   cached text images
-//   name.edited.mp4     the render
-// (name.zooms.json from version 0.2 is read once, to start the edit project.)
+// Files around a recording. Only the videos show in the recordings folder; the working files
+// live in a hidden .screen-recorder folder beside them:
+//   name.mp4                            the recording
+//   name.edited.mp4                     the render
+//   .screen-recorder/name.marks.json    written by stop_recording
+//   .screen-recorder/name.edit.json     the edit: cuts, speeds, zooms, text, background, cursor
+//   .screen-recorder/name.edit-assets/  cached text images
+// Before 0.3.1 these sat beside the video; they're moved into the hidden folder the first time
+// the recording is opened. (name.zooms.json from version 0.2 is read once, to start the edit project.)
 
-import { readFile, writeFile, access, stat, rename, unlink } from "node:fs/promises";
+import { readFile, writeFile, access, stat, rename, unlink, mkdir } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { renderProject, probeVideo, type VideoInfo } from "./render.js";
 import { planZooms, readPlan, ZOOM, type Mark } from "./zooms.js";
 import { defaultProject, normalizeProject, trimIdle, type CameraSettings, type CursorSettings, type EditProject } from "./project.js";
 
+export const DATA_DIR = ".screen-recorder";
+
 export const pathsFor = (file: string) => {
   const stem = file.replace(/\.mp4$/i, "");
+  const hidden = path.join(path.dirname(stem), DATA_DIR, path.basename(stem));
   return {
-    marks: `${stem}.marks.json`,
-    project: `${stem}.edit.json`,
-    assets: `${stem}.edit-assets`,
+    dataDir: path.join(path.dirname(stem), DATA_DIR),
+    marks: `${hidden}.marks.json`,
+    project: `${hidden}.edit.json`,
+    assets: `${hidden}.edit-assets`,
     edited: `${stem}.edited.mp4`,
     legacyZooms: `${stem}.zooms.json`,
   };
 };
 
 const exists = (p: string) => access(p).then(() => true, () => false);
+
+/** Move working files that versions before 0.3.1 kept beside the video into the hidden folder. */
+export async function tidyRecording(file: string): Promise<void> {
+  const paths = pathsFor(file);
+  const stem = file.replace(/\.mp4$/i, "");
+  const moves: [string, string][] = [
+    [`${stem}.marks.json`, paths.marks],
+    [`${stem}.edit.json`, paths.project],
+    [`${stem}.edit-assets`, paths.assets],
+  ];
+  for (const [from, to] of moves) {
+    if (!(await exists(from)) || (await exists(to))) continue;
+    await mkdir(paths.dataDir, { recursive: true });
+    await rename(from, to).catch(() => {});
+  }
+}
 
 export type MarksFile = {
   file: string;
@@ -35,6 +57,7 @@ export type MarksFile = {
 };
 
 export async function readMarks(file: string): Promise<MarksFile | null> {
+  await tidyRecording(file);
   const p = pathsFor(file).marks;
   if (!(await exists(p))) return null;
   const data = JSON.parse(await readFile(p, "utf8")) as MarksFile;
@@ -66,6 +89,7 @@ export type Session = {
 /** Load (or create) everything needed to edit or render a recording. */
 export async function loadSession(ffmpeg: string, file: string, opts: { zoom?: number; replan?: boolean; trimIdle?: boolean } = {}): Promise<Session> {
   const paths = pathsFor(file);
+  await tidyRecording(file);
   const [video, marksFile, source] = await Promise.all([probeVideo(ffmpeg, file), readMarks(file), fingerprint(file)]);
   const marks = marksFile?.marks ?? [];
   const notes: string[] = [];
@@ -120,6 +144,7 @@ export function saveProject(file: string, project: EditProject, take?: Fingerpri
     if (take && !sameTake(take, current)) throw new StaleEditError();
     const payload = JSON.stringify({ ...project, source: current }, null, 2);
     try {
+      await mkdir(path.dirname(target), { recursive: true });
       await writeFile(tmp, payload);
       await rename(tmp, target);
     } catch (e) {

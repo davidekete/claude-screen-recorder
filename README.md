@@ -49,14 +49,14 @@ Ask your agent something like:
 
 The agent lists the windows, starts recording, marks each click and keystroke as it acts, stops, and opens the editor. From there you can tweak the edit and export, or ask the agent to render it. Apps that show MCP prompts also offer **record_demo**: give it a task, and it walks the agent through the whole recording.
 
-The server tells every agent how to use it when it connects, so you don't need to explain the steps. Files go to `~/Movies/screen-recordings` (or `RECORDINGS_DIR`):
+The server tells every agent how to use it when it connects, so you don't need to explain the steps. Videos go to `~/Movies/screen-recordings` (or `RECORDINGS_DIR`):
 
 | File | What it is |
 | --- | --- |
 | `<name>.mp4` | The raw recording |
-| `<name>.marks.json` | Every action the agent marked: time, kind, position, pointer shape |
-| `<name>.edit.json` | The edit: clips, zooms, text, background, pointer and camera settings |
-| `<name>.edited.mp4` | The rendered video |
+| `<name>.edited.mp4` | The finished video |
+
+That's all you'll see there. The recorder's working files, such as the agent's marks and your edit, live in a hidden `.screen-recorder` folder beside the videos. Keep it if you want to reopen an edit later.
 
 You can also open the editor or render from a terminal:
 
@@ -75,13 +75,13 @@ Your agent starts a recording through the MCP server. The server launches SCK Re
 
 As the agent works, it tells the recorder what it just did. Each action is saved as a *mark*: what kind of action it was, where, and when. The video keeps recording the whole time.
 
-![While demo.mp4 records continuously, each of the agent's actions (click, type, click) becomes a mark in demo.marks.json with its time and position](docs/images/recording-marks.svg)
+![While demo.mp4 records continuously, each of the agent's actions (click, type, click) becomes a mark with its time and position](docs/images/recording-marks.svg)
 
 ### Motion
 
 The marks are turned into zooms, which you can change in the editor. From the marks and your edit, everything that moves is worked out ahead of time into a *motion track*, one state per frame. The editor preview and the export both draw from that same track, so what you preview is exactly what you export.
 
-![demo.marks.json gives planned zooms in demo.edit.json; both feed one motion track, which the editor preview and the export both draw from](docs/images/motion-overview.svg)
+![The marks give planned zooms in your edit; both feed one motion track, which the editor preview and the export both draw from](docs/images/motion-overview.svg)
 
 **Zooms.** Each action gets a window, from just before it to 2.5 s after. Windows that overlap or sit close together merge into one zoom, so the camera doesn't bounce in and out between nearby clicks.
 
@@ -112,7 +112,7 @@ Each thread draws a frame in layers, from the bottom up. When the camera holds s
 - [Install](docs/install.md): what setup does, setup for each app, updating, uninstalling and troubleshooting
 - [Recording](docs/recording.md): the MCP tools, marks, exact timing in browsers, and the ScreenCaptureKit helper
 - [The editor](docs/editor.md): timeline, zooms, text, background, pointer, camera, shortcuts
-- [Rendering and the edit file](docs/rendering.md): the render CLI and every field of `<name>.edit.json`
+- [Rendering and the edit file](docs/rendering.md): the render CLI and every field of the edit file
 - [How the motion works](docs/motion.md): zoom planning, the camera, and the pointer
 - [Development](docs/development.md): building from source, tests, project layout, releasing
 - [Changelog](CHANGELOG.md)

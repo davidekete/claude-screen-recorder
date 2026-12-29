@@ -6,7 +6,7 @@
 screen-recorder-mcp-render <recording.mp4> [options]
 ```
 
-With no edit yet, it plans one from the marks, saves it as `<name>.edit.json`, then renders `<name>.edited.mp4`.
+With no edit yet, it plans one from the marks, saves it as the edit file, then renders `<name>.edited.mp4`.
 
 | Option | Meaning |
 | --- | --- |
@@ -25,7 +25,9 @@ Pointer and animation options are saved into the edit, so the editor and later r
 
 Rendering composites frames on all but one of your Mac's cores (fewer on Macs with less memory), then encodes with Apple's hardware encoder. When the camera holds still on an unchanged screen, the last frame's picture is reused instead of being redrawn. A 1080p export with motion blur takes about 1.4 times the video's length on an M3 Pro. The video is written to a `.partial` file and moved into place only when the render succeeds, so a failed render never replaces a good one.
 
-## `<name>.edit.json`
+## The edit file
+
+The edit is saved as `.screen-recorder/<name>.edit.json`, in a hidden folder beside the video.
 
 The edit holds everything except the recording. The editor writes it, but it's plain JSON you can change by hand. Times are milliseconds in the original recording.
 

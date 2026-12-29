@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Render a recording from the command line:
 //   screen-recorder-mcp-render <recording.mp4> [--zoom 2] [--replan] [--plan-only] [--no-cursor|--cursor] [--cursor-size 1.5] [--zoom-animation mellow] [--out file.mp4]
-// Pointer and zoom-animation flags are saved into <name>.edit.json, so later renders and the editor keep them.
+// Pointer and zoom-animation flags are saved into the recording's edit file, so later renders and the editor keep them.
 
 import { parseArgs } from "node:util";
 import { loadSession, pathsFor, renderFile } from "./edit.js";
