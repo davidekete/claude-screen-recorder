@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, rm, readFile } from "node:fs/promises";
+import { mkdtemp, writeFile, rm, readFile, readdir, mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -8,7 +8,7 @@ import { Spring, CAMERA_SPRING } from "../dist/spring.js";
 import { defaultProject, normalizeProject, TimeMap, contentRect } from "../dist/project.js";
 import { planZooms, panFromPoint, pressTargetAt, cursorTargetAt, positioned } from "../dist/zooms.js";
 import { computeTrack } from "../dist/motion.js";
-import { saveProject, pathsFor, startRender, StaleEditError } from "../dist/edit.js";
+import { saveProject, pathsFor, startRender, StaleEditError, tidyRecording } from "../dist/edit.js";
 
 test("normalizeProject rejects prototype keys for overlay font", () => {
   const proj = normalizeProject({
@@ -162,6 +162,37 @@ test("saveProject serializes atomic writes and startRender rejects input === out
     const saved = JSON.parse(await readFile(pathsFor(mp4).project, "utf8"));
     assert.equal(saved.cursor.size, 3);
     assert.throws(() => startRender("/usr/bin/false", mp4, { output: mp4 }), /different from the input/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("working files live in a hidden folder, and old ones beside the video are moved there", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "csr-test-"));
+  try {
+    const mp4 = path.join(dir, "demo.mp4");
+    await writeFile(mp4, "fake-mp4");
+    assert.equal(path.dirname(pathsFor(mp4).marks), path.join(dir, ".screen-recorder"));
+    assert.equal(pathsFor(mp4).edited, path.join(dir, "demo.edited.mp4"));
+
+    await writeFile(path.join(dir, "demo.marks.json"), '{"marks":[]}');
+    await writeFile(path.join(dir, "demo.edit.json"), '{"old":true}');
+    await mkdir(path.join(dir, "demo.edit-assets"));
+    await writeFile(path.join(dir, "demo.edit-assets", "t.png"), "png");
+    await tidyRecording(mp4);
+    assert.deepEqual((await readdir(dir)).sort(), [".screen-recorder", "demo.mp4"]);
+    assert.equal(await readFile(pathsFor(mp4).marks, "utf8"), '{"marks":[]}');
+    assert.equal(await readFile(path.join(pathsFor(mp4).assets, "t.png"), "utf8"), "png");
+
+    // A newer file already in the hidden folder wins over an old one beside the video.
+    await writeFile(path.join(dir, "demo.edit.json"), '{"stale":true}');
+    await tidyRecording(mp4);
+    assert.equal(await readFile(pathsFor(mp4).project, "utf8"), '{"old":true}');
+
+    const other = path.join(dir, "fresh.mp4");
+    await writeFile(other, "fake-mp4");
+    await saveProject(other, defaultProject({ width: 100, height: 100 }, 1000, []));
+    assert.ok(!(await readdir(dir)).includes("fresh.edit.json"));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -655,7 +686,6 @@ test("rendering on worker threads gives exactly the same frames as one thread", 
 
 // ---- Setup for every MCP client, and what the server tells agents
 
-import { mkdir } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";

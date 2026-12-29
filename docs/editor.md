@@ -6,7 +6,7 @@ Open it with the `open_editor` tool, or from a terminal:
 screen-recorder-mcp-editor ~/Movies/screen-recordings/demo.mp4 [--port 4321] [--no-open]
 ```
 
-It runs a small local server and opens the editor in your browser. Edits save to `<name>.edit.json` as you make them; there's no Save button.
+It runs a small local server and opens the editor in your browser. Edits save as you make them; there's no Save button.
 
 ## Layout
 
@@ -69,4 +69,4 @@ The camera starts moving before a zoom's bar on the timeline, up to about 0.6 s 
 
 ## Safety
 
-The server listens on `127.0.0.1` only, and every request needs the random token in the editor's URL. If the recording changes (a new take with the same name), the old edit is kept as `<name>.edit.previous-<time>.json` and a new one starts.
+The server listens on `127.0.0.1` only, and every request needs the random token in the editor's URL. If the recording changes (a new take with the same name), the old edit is kept as `.screen-recorder/<name>.edit.previous-<time>.json` and a new one starts.

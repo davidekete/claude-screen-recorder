@@ -10,9 +10,9 @@ The MCP server gives your agent these tools. When it connects, it also tells the
 | `check_permission` | Checks Screen Recording permission and which recorder will be used, with advice when something's missing |
 | `start_recording` | Starts recording a window (`app`, `title`) or a `region`. Returns a recording id |
 | `mark` | Logs an action (`kind`, `x`, `y`, `label`, `cursor`) with its time in the video |
-| `stop_recording` | Finishes the MP4 and writes `<name>.marks.json` beside it |
+| `stop_recording` | Finishes the MP4 and saves the marks |
 | `open_editor` | Opens the editor for a recording in your browser and returns its URL |
-| `plan_zooms` | Creates `<name>.edit.json` if needed and returns its zooms |
+| `plan_zooms` | Creates the edit if needed and returns its zooms |
 | `render_edit` | Renders `<name>.edited.mp4` in the background. Returns a job id |
 | `render_status` | Progress of a render |
 
@@ -99,3 +99,15 @@ Video is encoded with Apple's hardware encoder (`h264_videotoolbox`) at 16 Mbps,
 - **Mark times can be about 0.1 s early**: the clock starts when the recorder reports its first frame, slightly after the frame itself.
 - **A browser built into an AI app is part of that app's window.** Record the app itself, such as `app: "Claude"`, and crop to the browser pane when editing.
 - To let a chat app pick up the finished files, connect `RECORDINGS_DIR` to it. In Claude Desktop, that's **+ → Add folder**.
+
+## Where the files go
+
+The recordings folder only shows videos: `<name>.mp4` and, once rendered, `<name>.edited.mp4`. Everything else goes in a hidden `.screen-recorder` folder beside them:
+
+| File | What it is |
+| --- | --- |
+| `.screen-recorder/<name>.marks.json` | Every action the agent marked: time, kind, position, pointer shape |
+| `.screen-recorder/<name>.edit.json` | The edit, described in [Rendering](rendering.md#the-edit-file) |
+| `.screen-recorder/<name>.edit-assets/` | Cached images of text overlays |
+
+Versions before 0.3.1 kept these beside the video. They're moved into the hidden folder the first time the recording is opened or rendered. In Finder, press ⌘⇧. to show hidden files.

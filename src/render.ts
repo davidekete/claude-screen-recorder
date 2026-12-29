@@ -8,6 +8,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import os from "node:os";
 import { Worker } from "node:worker_threads";
+import path from "node:path";
 import { rename, unlink } from "node:fs/promises";
 import { backdropSampler, computeTrack, cursorShadow, exposures, roundRectDistance, RING_COLOR, type FrameState, type Track } from "./motion.js";
 import { SHAPES, rotated, type Poly } from "./shapes.js";
@@ -80,7 +81,8 @@ export async function renderProject(o: RenderOptions): Promise<{ frames: number;
   ], { stdio: ["ignore", "pipe", "pipe"] });
   // Encode to a side file and move it into place only when everything succeeded, so a failed or
   // interrupted render never replaces a good one with a truncated file.
-  const partial = o.output.replace(/(\.[^./]+)?$/, ".partial$1");
+  // It's a dot file, so it stays out of sight in Finder.
+  const partial = path.join(path.dirname(o.output), "." + path.basename(o.output).replace(/(\.[^./]+)?$/, ".partial$1"));
   const enc = spawn(o.ffmpeg, [
     "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", `${W}x${H}`, "-r", String(fps), "-i", "pipe:0",
     ...(outW !== W || outH !== H ? ["-vf", `scale=${outW}:${outH}:flags=lanczos`] : []),

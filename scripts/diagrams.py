@@ -49,9 +49,9 @@ def pill(cx, text):
     return (f'<g class="c-coral"><rect x="{cx-30}" y="40" width="60" height="24" rx="12" stroke-width="0.5"/>'
             f'<text class="ts" x="{cx}" y="52" text-anchor="middle" dominant-baseline="central">{text}</text></g>')
 D["recording-marks"] = dict(h=290, title="Each action becomes a mark",
-  desc="While the video records continuously, every action the agent takes, such as a click or typing, is saved as a mark in demo.marks.json with its time, kind and position.",
+  desc="While the video records continuously, every action the agent takes, such as a click or typing, is saved as a mark with its time, kind and position.",
   body="".join([
-    t(40, 52, "Agent acts", anchor="start"), t(40, 128, "demo.marks.json", anchor="start"), t(40, 198, "demo.mp4", anchor="start"),
+    t(40, 52, "Agent acts", anchor="start"), t(40, 128, "Marks", anchor="start"), t(40, 198, "demo.mp4", anchor="start"),
     pill(230, "click"), pill(380, "type"), pill(530, "click"),
     arr(230, 64, 230, 98), arr(380, 64, 380, 98), arr(530, 64, 530, 98),
     node(175, 100, 110, "click · 2.4 s", "at 812, 340"),
@@ -63,10 +63,10 @@ D["recording-marks"] = dict(h=290, title="Each action becomes a mark",
 
 # 3. Overview: marks and edit become one motion track
 D["motion-overview"] = dict(h=336, title="One motion track for preview and export",
-  desc="The zoom planner turns demo.marks.json into planned zooms in demo.edit.json, which you can change in the editor. Together they give the motion track, one state per frame. The editor preview and the export both draw from it, so they match exactly.",
+  desc="The zoom planner turns the marks into planned zooms in the edit, which you can change in the editor. Together they give the motion track, one state per frame. The editor preview and the export both draw from it, so they match exactly.",
   body="".join([
-    node(80, 40, 200, "demo.marks.json", "what the agent did"),
-    node(400, 40, 200, "demo.edit.json", "zooms, text, style"),
+    node(80, 40, 200, "Marks", "what the agent did"),
+    node(400, 40, 200, "Your edit", "zooms, text, style"),
     arr(280, 68, 398, 68), t(339, 56, "planned zooms"),
     node(140, 140, 400, "Motion track", "camera, pointer, rings, text: one state per frame", "c-purple"),
     arr(180, 96, 180, 138), arr(500, 96, 500, 138),

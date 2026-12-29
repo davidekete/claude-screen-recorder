@@ -752,12 +752,13 @@ server.registerTool("stop_recording", {
     if (code === "timeout") rec.proc.kill("SIGKILL");
   }
   recordings.delete(id);
-  const marksFile = rec.file.replace(/\.mp4$/, ".marks.json");
+  const marksFile = pathsFor(rec.file).marks;
   // Mark times are in milliseconds from the first frame; positions are in video pixels.
-  const writeMarks = () => writeFile(marksFile, JSON.stringify({
+  // They go in the hidden .screen-recorder folder: people only see the videos.
+  const writeMarks = async () => (await mkdir(path.dirname(marksFile), { recursive: true }), writeFile(marksFile, JSON.stringify({
     file: rec.file, seconds, region_points: rec.region, scale: rec.scale, page_origin: rec.pageOrigin,
     time_unit: "ms", marks: rec.marks,
-  }, null, 2));
+  }, null, 2)));
   try {
     if (rec.backend === "sck" && rec.rawFile) await normalizeToMp4(rec.rawFile, rec.file, rec.fps ?? 30);
     if (rec.backend === "screencapture" && rec.movFile) await toMp4(rec.movFile, rec.file);
@@ -792,7 +793,7 @@ server.registerTool("open_editor", {
   title: "Open editor",
   description:
     "Open the video editor for a recording in the browser: preview, cut and speed up parts, adjust zooms, add text, " +
-    "set a background and the pointer style, then export. Edits are saved to <name>.edit.json as they're made. Returns the editor URL.",
+    "set a background and the pointer style, then export. Edits are saved as they're made. Returns the editor URL.",
   inputSchema: {
     file: z.string().describe("The recording's .mp4 path (relative paths are in the recordings folder)"),
     open: z.boolean().default(true).describe("Open the URL in the default browser"),
@@ -807,7 +808,7 @@ server.registerTool("open_editor", {
 server.registerTool("plan_zooms", {
   title: "Plan zooms",
   description:
-    "Create (or read) the edit project <name>.edit.json for a recording and return its zooms: one per burst of clicks or typing. " +
+    "Create (or read) the edit project for a recording and return its zooms: one per burst of clicks or typing. " +
     "Zooms can be changed in the editor (open_editor) or in the file: start/end (ms), zoom (1-6), mode ('auto' follows the marks, " +
     "'manual' holds target {x,y} in 0..1), snap, instant, disabled.",
   inputSchema: {
@@ -825,7 +826,7 @@ server.registerTool("render_edit", {
   title: "Render edit",
   description:
     "Render a recording with its edit (cuts, speed, zooms, text, background, drawn pointer) into <name>.edited.mp4. " +
-    "Uses <name>.edit.json, creating it first if needed. Runs in the background: poll render_status with the returned job id. " +
+    "Uses the recording's edit, creating it first if needed. Runs in the background: poll render_status with the returned job id. " +
     "A render already running to the same output is returned instead of starting another.",
   inputSchema: {
     file: z.string().describe("The recording's .mp4 path (relative paths are in the recordings folder)"),

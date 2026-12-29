@@ -1,6 +1,6 @@
 {
   "name": "screen-recorder-mcp",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Screen recorder MCP server for macOS: lets any AI agent record a window while it works, then turns the take into a polished demo video with auto-zooms, a drawn pointer, cuts, text and a background",
   "mcpName": "io.github.davidekete/screen-recorder-mcp",
   "keywords": [
